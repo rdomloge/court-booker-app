@@ -2,6 +2,8 @@ package domloge.courtbooker;
 
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
@@ -31,6 +33,8 @@ import java.util.List;
  */
 @Service
 public class BetterApiClient {
+
+    private static final Logger logger = LoggerFactory.getLogger(BetterApiClient.class);
 
     private static final String BASE_URL = "https://better-admin.org.uk/api";
     private static final String LOGIN_URL = BASE_URL + "/auth/customer/login";
@@ -65,8 +69,8 @@ public class BetterApiClient {
     public LoginResponse login(String username, String password) throws Exception {
         String jsonPayload = String.format("{\"username\":\"%s\",\"password\":\"%s\"}", username, password);
 
-        System.out.println("POST to: " + LOGIN_URL);
-        System.out.println("Payload: " + jsonPayload);
+        logger.debug("POST to: {}", LOGIN_URL);
+        logger.debug("Payload: {}", jsonPayload);
 
         HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(LOGIN_URL))
@@ -80,8 +84,8 @@ public class BetterApiClient {
 
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-        System.out.println("Response status: " + response.statusCode());
-        System.out.println("Response body: " + response.body());
+        logger.debug("Response status: {}", response.statusCode());
+        logger.debug("Response body: {}", response.body());
 
         LoginResponse loginResponse = objectMapper.readValue(response.body(), LoginResponse.class);
 
@@ -109,7 +113,7 @@ public class BetterApiClient {
     public AvailabilityResponse getAvailability(String venue, String activity, LocalDate date) throws Exception {
         String url = String.format(AVAILABILITY_URL, venue, activity, date.toString());
 
-        System.out.println("GET: " + url);
+        logger.debug("GET: {}", url);
 
         HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(url))
@@ -122,8 +126,8 @@ public class BetterApiClient {
 
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-        System.out.println("Response status: " + response.statusCode());
-        System.out.println("Response body: " + response.body());
+        logger.debug("Response status: {}", response.statusCode());
+        logger.debug("Response body: {}", response.body());
 
         return objectMapper.readValue(response.body(), AvailabilityResponse.class);
     }
@@ -149,7 +153,7 @@ public class BetterApiClient {
     public SlotsResponse getSlots(String venue, String activity, String date, String startTime, String endTime, String compositeKey) throws Exception {
         String url = String.format(SLOTS_URL, venue, activity, date, startTime, endTime, compositeKey);
 
-        System.out.println("GET: " + url);
+        logger.debug("GET: {}", url);
 
         HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(url))
@@ -162,8 +166,8 @@ public class BetterApiClient {
 
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-        System.out.println("Response status: " + response.statusCode());
-        System.out.println("Response body: " + response.body());
+        logger.debug("Response status: {}", response.statusCode());
+        logger.debug("Response body: {}", response.body());
 
         return objectMapper.readValue(response.body(), SlotsResponse.class);
     }
@@ -193,8 +197,8 @@ public class BetterApiClient {
             slot.pricing_option_id()
         );
 
-        System.out.println("POST to: " + CART_ADD_URL);
-        System.out.println("Payload: " + jsonPayload);
+        logger.debug("POST to: {}", CART_ADD_URL);
+        logger.debug("Payload: {}", jsonPayload);
 
         HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(CART_ADD_URL))
@@ -209,8 +213,8 @@ public class BetterApiClient {
 
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-        System.out.println("Response status: " + response.statusCode());
-        System.out.println("Response body: " + response.body());
+        logger.debug("Response status: {}", response.statusCode());
+        logger.debug("Response body: {}", response.body());
 
         return objectMapper.readValue(response.body(), CartResponse.class);
     }
