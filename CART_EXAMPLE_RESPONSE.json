@@ -1,0 +1,83 @@
+{
+    "data": {
+        "id": 112086926,
+        "source": "activity-booking",
+        "total": 0,
+        "formattedTotal": "\u00a30.00",
+        "balance": 0,
+        "formattedBalance": "\u00a30.00",
+        "item_count": 1,
+        "items": [
+            {
+                "id": 144193235,
+                "cartable_id": 89641839,
+                "cartable_type": "activity",
+                "parent_item_id": null,
+                "name": "Badminton 40min (Sat 18 Apr - 09:00)",
+                "membership_user_id": null,
+                "price": {
+                    "benefit_applied": "Daily Racquets",
+                    "package_applied": false,
+                    "formatted": "\u00a30.00",
+                    "raw": 0
+                },
+                "user_friendly_type": "Activity",
+                "enable_print_receipt": false,
+                "cartable_resource": {
+                    "id": 89641839,
+                    "name": "Badminton 40min",
+                    "duration": "40min",
+                    "venue_name": "Basingstoke Sports Centre",
+                    "location": {
+                        "id": "5232",
+                        "name": "Sports Hall Court 4",
+                        "type": "resource",
+                        "slug": "sports-hall-court-4",
+                        "venue_id": 90274,
+                        "venue_slug": "basingstoke-sports-centre"
+                    },
+                    "date": {
+                        "raw": "2026-04-18",
+                        "raw_pretty": "18\/04\/2026",
+                        "day_pretty": "Sat",
+                        "date_pretty": "18 Apr",
+                        "full_date_pretty": "Sat 18 April 2026",
+                        "full_date": "18 April 2026",
+                        "difference": "4 days from now",
+                        "tz": "Europe\/London"
+                    },
+                    "starts_at": {
+                        "format_12_hour": "9:00am",
+                        "format_24_hour": "09:00"
+                    },
+                    "ends_at": {
+                        "format_12_hour": "9:40am",
+                        "format_24_hour": "09:40"
+                    }
+                },
+                "sort_by": 0,
+                "quantity": 1,
+                "max_quantity": 1,
+                "notes": [],
+                "child_items": [],
+                "promotion_code": null
+            }
+        ],
+        "payments": [],
+        "uuid": "53f20a9a-28b1-4206-9bd6-930aa34e6053",
+        "credits": {
+            "membership": {
+                "type": "membership",
+                "total_available": 0,
+                "max_applicable": 0
+            },
+            "general": {
+                "type": "general",
+                "total_available": 0,
+                "max_applicable": 0
+            }
+        },
+        "attendeeWaiversRequired": false,
+        "itemHash": "MTQ0MTkzMjM1"
+    }
+}

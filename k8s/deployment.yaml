@@ -1,0 +1,130 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: court-booker
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: court-booker-credentials
+  namespace: court-booker
+type: Opaque
+stringData:
+  login.user.name: "CHANGEME"
+  login.user.password: "CHANGEME"
+  notifications.webhook.url: ""
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: court-booker-data
+  namespace: court-booker
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path  # Default k3s storage class
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: court-booker
+  namespace: court-booker
+  labels:
+    app: court-booker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: court-booker
+  template:
+    metadata:
+      labels:
+        app: court-booker
+    spec:
+      containers:
+        - name: court-booker
+          image: REGISTRY/court-booker:latest  # Update with your registry
+          ports:
+            - containerPort: 8080
+          env:
+            - name: login.user.name
+              valueFrom:
+                secretKeyRef:
+                  name: court-booker-credentials
+                  key: login.user.name
+            - name: login.user.password
+              valueFrom:
+                secretKeyRef:
+                  name: court-booker-credentials
+                  key: login.user.password
+            - name: notifications.webhook.url
+              valueFrom:
+                secretKeyRef:
+                  name: court-booker-credentials
+                  key: notifications.webhook.url
+            - name: schedules.file.path
+              value: /app/data/schedules.json
+            - name: JAVA_OPTS
+              value: "-Xmx256m -Xms128m"
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: court-booker-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: court-booker
+  namespace: court-booker
+spec:
+  selector:
+    app: court-booker
+  ports:
+    - port: 80
+      targetPort: 8080
+  type: ClusterIP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: court-booker
+  namespace: court-booker
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+spec:
+  rules:
+    - host: court-booker.local  # Update with your hostname
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: court-booker
+                port:
+                  number: 80

@@ -41,6 +41,8 @@ public class BetterApiClient {
     private static final String AVAILABILITY_URL = BASE_URL + "/activities/venue/%s/activity/%s/times?date=%s";
     private static final String SLOTS_URL = BASE_URL + "/activities/venue/%s/activity/%s/slots?date=%s&start_time=%s&end_time=%s&composite_key=%s";
     private static final String CART_ADD_URL = BASE_URL + "/activities/cart/add";
+    private static final String CART_URL = BASE_URL + "/activities/cart";
+    private static final String CHECKOUT_URL = BASE_URL + "/checkout/complete";
 
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
@@ -102,7 +104,8 @@ public class BetterApiClient {
      * <p>This is typically the first step in the booking flow. Each returned {@link TimeSlot}
      * contains a {@code composite_key} needed for the subsequent {@link #getSlots} call.</p>
      *
-     * <p>Does not require authentication.</p>
+     * <p>Does not require authentication, but including a bearer token allows
+     * fetching availability further into the future.</p>
      *
      * @param venue    the venue slug (e.g., "basingstoke-sports-centre")
      * @param activity the activity slug (e.g., "badminton-40min")
@@ -115,14 +118,19 @@ public class BetterApiClient {
 
         logger.debug("GET: {}", url);
 
-        HttpRequest request = HttpRequest.newBuilder()
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
             .uri(URI.create(url))
             .header("Accept", "application/json")
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .header("Origin", "https://bookings.better.org.uk")
             .header("Referer", "https://bookings.better.org.uk/")
-            .GET()
-            .build();
+            .GET();
+
+        if (authToken != null) {
+            builder.header("Authorization", "Bearer " + authToken);
+        }
+
+        HttpRequest request = builder.build();
 
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
@@ -139,7 +147,8 @@ public class BetterApiClient {
      * a {@link TimeSlot} returned by {@link #getAvailability}. Each returned {@link CourtSlot}
      * represents a bookable court with its unique {@code id} needed for {@link #addToCart}.</p>
      *
-     * <p>Does not require authentication.</p>
+     * <p>Does not require authentication, but including a bearer token grants preferential
+     * treatment for the associated account.</p>
      *
      * @param venue        the venue slug (e.g., "basingstoke-sports-centre")
      * @param activity     the activity slug (e.g., "badminton-40min")
@@ -155,14 +164,19 @@ public class BetterApiClient {
 
         logger.debug("GET: {}", url);
 
-        HttpRequest request = HttpRequest.newBuilder()
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
             .uri(URI.create(url))
             .header("Accept", "application/json")
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .header("Origin", "https://bookings.better.org.uk")
             .header("Referer", "https://bookings.better.org.uk/")
-            .GET()
-            .build();
+            .GET();
+
+        if (authToken != null) {
+            builder.header("Authorization", "Bearer " + authToken);
+        }
+
+        HttpRequest request = builder.build();
 
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
@@ -217,6 +231,123 @@ public class BetterApiClient {
         logger.debug("Response body: {}", response.body());
 
         return objectMapper.readValue(response.body(), CartResponse.class);
+    }
+
+    /**
+     * Fetches the current cart contents for verification before checkout.
+     *
+     * <p>Requires authentication.</p>
+     *
+     * @return the cart details including items and itemHash
+     * @throws IllegalStateException if not logged in
+     * @throws Exception if the HTTP request fails or response cannot be parsed
+     */
+    public CartDetailsResponse getCart() throws Exception {
+        if (authToken == null) {
+            throw new IllegalStateException("Must be logged in to get cart");
+        }
+
+        logger.debug("GET: {}", CART_URL);
+
+        HttpRequest request = HttpRequest.newBuilder()
+            .uri(URI.create(CART_URL))
+            .header("Accept", "application/json")
+            .header("Authorization", "Bearer " + authToken)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .header("Origin", "https://bookings.better.org.uk")
+            .header("Referer", "https://bookings.better.org.uk/")
+            .GET()
+            .build();
+
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+        logger.debug("Response status: {}", response.statusCode());
+        logger.debug("Response body: {}", response.body());
+
+        return objectMapper.readValue(response.body(), CartDetailsResponse.class);
+    }
+
+    /**
+     * Completes the checkout process.
+     *
+     * <p>Requires authentication.</p>
+     *
+     * @param itemHash the itemHash from the cart response
+     * @return the checkout response containing the order ID
+     * @throws IllegalStateException if not logged in
+     * @throws Exception if the HTTP request fails or response cannot be parsed
+     */
+    public CheckoutResponse completeCheckout(String itemHash) throws Exception {
+        if (authToken == null) {
+            throw new IllegalStateException("Must be logged in to checkout");
+        }
+
+        String jsonPayload = String.format(
+            "{\"completed_waivers\":[],\"payments\":[],\"selected_user_id\":null,\"source\":\"activity-booking\",\"terms\":[1],\"item_hash\":\"%s\"}",
+            itemHash
+        );
+
+        logger.debug("POST to: {}", CHECKOUT_URL);
+        logger.debug("Payload: {}", jsonPayload);
+
+        HttpRequest request = HttpRequest.newBuilder()
+            .uri(URI.create(CHECKOUT_URL))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("Authorization", "Bearer " + authToken)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .header("Origin", "https://bookings.better.org.uk")
+            .header("Referer", "https://bookings.better.org.uk/")
+            .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
+            .build();
+
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+        logger.debug("Response status: {}", response.statusCode());
+        logger.debug("Response body: {}", response.body());
+
+        return objectMapper.readValue(response.body(), CheckoutResponse.class);
+    }
+
+    /**
+     * Verifies the cart contents match expectations, then completes checkout.
+     *
+     * @param expectedBenefit the expected benefit_applied string (e.g., "Daily Racquets")
+     * @param expectedRawPrice the expected raw price value (e.g., 0)
+     * @param log the run log to append progress to
+     * @return the checkout response
+     * @throws Exception if verification fails or the HTTP requests fail
+     */
+    public CheckoutResponse checkout(String expectedBenefit, int expectedRawPrice, RunLog log) throws Exception {
+        log.append("\n=== Fetching cart for verification ===");
+        CartDetailsResponse cart = getCart();
+
+        if (cart.data().items() == null || cart.data().items().isEmpty()) {
+            throw new RuntimeException("Cart is empty - nothing to checkout");
+        }
+
+        for (CartItem item : cart.data().items()) {
+            if (!expectedBenefit.equals(item.price().benefit_applied())) {
+                throw new RuntimeException(String.format(
+                    "Cart verification failed: expected benefit '%s' but got '%s' for item: %s",
+                    expectedBenefit, item.price().benefit_applied(), item.name()));
+            }
+            if (item.price().raw() != expectedRawPrice) {
+                throw new RuntimeException(String.format(
+                    "Cart verification failed: expected raw price %d but got %d for item: %s",
+                    expectedRawPrice, item.price().raw(), item.name()));
+            }
+            log.appendf("  Verified: %s | benefit=%s | raw=%d", item.name(), item.price().benefit_applied(), item.price().raw());
+        }
+
+        String itemHash = cart.data().itemHash();
+        log.append("Item hash: " + itemHash);
+
+        log.append("\n=== Completing checkout ===");
+        CheckoutResponse response = completeCheckout(itemHash);
+        log.append("Checkout complete! Order ID: " + response.complete_order_id());
+
+        return response;
     }
 
     /**
@@ -390,5 +521,37 @@ public class BetterApiClient {
         String message,
         Object data,
         Integer status
+    ) {}
+
+    /** Response from GET /api/activities/cart. */
+    public record CartDetailsResponse(CartDetails data) {}
+
+    public record CartDetails(
+        long id,
+        String source,
+        int total,
+        String formattedTotal,
+        int item_count,
+        List<CartItem> items,
+        String itemHash
+    ) {}
+
+    public record CartItem(
+        long id,
+        String name,
+        CartItemPrice price
+    ) {}
+
+    public record CartItemPrice(
+        String benefit_applied,
+        boolean package_applied,
+        String formatted,
+        int raw
+    ) {}
+
+    /** Response from POST /api/checkout/complete. */
+    public record CheckoutResponse(
+        long complete_order_id,
+        List<Object> informational_cards
     ) {}
 }
