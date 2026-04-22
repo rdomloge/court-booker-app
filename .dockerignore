@@ -1,12 +1,17 @@
-# Ignore build artifacts and IDE files
 target/
-*.jar
-*.class
+.git/
+.gitignore
+.maven/
+*.md
+.DS_Store
 .idea/
 *.iml
-.vscode/
-.settings/
-.classpath
-.project
-*.log
 node_modules/
+.vscode/
+*.swp
+*.swo
+*~
+.env
+.env.local
+k8s/
+scripts/

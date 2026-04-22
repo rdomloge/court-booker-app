@@ -1,22 +1,34 @@
-# Stage 1: Build
-FROM eclipse-temurin:17-jdk AS build
-WORKDIR /app
+FROM alpine:3.19 AS maven-builder
+
+RUN apk add --no-cache openjdk21-jdk maven
+
+WORKDIR /build
 COPY pom.xml .
+RUN mvn dependency:resolve dependency:resolve-plugins -q
+
 COPY src ./src
-RUN apt-get update && apt-get install -y maven && \
-    mvn clean package -DskipTests && \
-    mv target/*.jar app.jar
+RUN mvn clean package -DskipTests -q && \
+    mv target/court-booker-*.jar /build/app.jar
 
-# Stage 2: Runtime
-FROM eclipse-temurin:17-jre
+# Runtime stage
+FROM alpine:3.19
+
+RUN apk add --no-cache openjdk21-jre
+
 WORKDIR /app
-COPY --from=build /app/app.jar app.jar
 
-# Schedules file will be persisted via a volume
-VOLUME /app/data
+RUN addgroup -S app && adduser -S app -G app
+COPY --from=maven-builder --chown=app:app /build/app.jar .
 
-ENV JAVA_OPTS=""
-
+USER app
 EXPOSE 8080
 
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]
+ENTRYPOINT ["java", \
+  "-Xms64m", \
+  "-Xmx256m", \
+  "-XX:+UseG1GC", \
+  "-XX:MaxGCPauseMillis=200", \
+  "-XX:+HeapDumpOnOutOfMemoryError", \
+  "-XX:HeapDumpPath=/tmp", \
+  "-jar", \
+  "app.jar"]
