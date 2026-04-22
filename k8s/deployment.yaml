@@ -12,7 +12,22 @@ type: Opaque
 stringData:
   login.user.name: "CHANGEME"
   login.user.password: "CHANGEME"
-  notifications.webhook.url: ""
+  notifications.webhook.url: "SET ME"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: court-booker-config
+  namespace: court-booker
+data:
+  application.properties: |
+    spring.application.name=court-booker
+    booking.confirm=false
+    booking.venue=basingstoke-sports-centre
+    booking.activity=badminton-40min
+    schedules.file.path=/app/data/schedules.json
+    management.endpoints.web.exposure.include=health
+    management.endpoint.health.show-details=always
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -34,8 +49,14 @@ metadata:
   namespace: court-booker
   labels:
     app: court-booker
+    version: v1
 spec:
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: court-booker
@@ -44,18 +65,31 @@ spec:
       labels:
         app: court-booker
     spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values:
+                      - arm64
       containers:
         - name: court-booker
-          image: REGISTRY/court-booker:latest  # Update with your registry
+          image: rdomloge/court-booker:latest
+          imagePullPolicy: Always
           ports:
-            - containerPort: 8080
+            - name: http
+              containerPort: 8080
+              protocol: TCP
           env:
-            - name: login.user.name
+            - name: USER_NAME
               valueFrom:
                 secretKeyRef:
                   name: court-booker-credentials
                   key: login.user.name
-            - name: login.user.password
+            - name: PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: court-booker-credentials
@@ -67,64 +101,68 @@ spec:
                   key: notifications.webhook.url
             - name: schedules.file.path
               value: /app/data/schedules.json
-            - name: JAVA_OPTS
-              value: "-Xmx256m -Xms128m"
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: config
+              mountPath: /app/config
+              readOnly: true
           resources:
             requests:
-              memory: "256Mi"
-              cpu: "100m"
+              memory: "128Mi"
+              cpu: "50m"
             limits:
               memory: "512Mi"
               cpu: "500m"
           livenessProbe:
             httpGet:
               path: /actuator/health
-              port: 8080
-            initialDelaySeconds: 30
+              port: http
+            initialDelaySeconds: 60
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 10
           readinessProbe:
             httpGet:
-              path: /actuator/health
-              port: 8080
-            initialDelaySeconds: 20
+              path: /actuator/health/readiness
+              port: http
+            initialDelaySeconds: 60
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop:
+                - ALL
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: court-booker-data
+        - name: config
+          configMap:
+            name: court-booker-config
+      securityContext:
+        fsGroup: 1000
+      terminationGracePeriodSeconds: 30
+      restartPolicy: Always
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: court-booker
   namespace: court-booker
+  labels:
+    app: court-booker
 spec:
+  type: LoadBalancer
   selector:
     app: court-booker
   ports:
-    - port: 80
+    - name: http
+      port: 9099
       targetPort: 8080
-  type: ClusterIP
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: court-booker
-  namespace: court-booker
-  annotations:
-    traefik.ingress.kubernetes.io/router.entrypoints: web
-spec:
-  rules:
-    - host: court-booker.local  # Update with your hostname
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: court-booker
-                port:
-                  number: 80
+      protocol: TCP
