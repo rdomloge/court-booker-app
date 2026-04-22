@@ -120,7 +120,7 @@ public class ScheduleService {
     private void registerTask(Schedule schedule) {
         unregisterTask(schedule.getId());
         try {
-            CronTrigger trigger = new CronTrigger(schedule.getCronExpression());
+            CronTrigger trigger = new CronTrigger(schedule.getCronExpression(), TimeZone.getTimeZone("Europe/London"));
             ScheduledFuture<?> future = taskScheduler.schedule(
                     () -> runSchedule(schedule.getId(), schedule.getStrategyName()),
                     trigger
