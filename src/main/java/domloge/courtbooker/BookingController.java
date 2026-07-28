@@ -7,6 +7,7 @@ import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -18,6 +19,8 @@ import java.util.stream.Collectors;
 public class BookingController {
 
     private static final Logger logger = LoggerFactory.getLogger(BookingController.class);
+
+    static final String ALREADY_ACTIVE_REASON = "Another booking run is already active";
 
     private final BetterApiClient betterApiClient;
     private final BookingFlow bookingFlow;
@@ -33,6 +36,13 @@ public class BookingController {
 
     @Value("${booking.confirm:false}")
     private boolean confirmBooking;
+
+    /**
+     * One fair permit shared by manual and scheduled executions. Acquired on the submitting
+     * thread so a second manual request is rejected instead of queueing behind the first in
+     * the single-thread executor and running late.
+     */
+    private final Semaphore bookingPermit = new Semaphore(1, true);
 
     private final ExecutorService runExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService sseExecutor = Executors.newCachedThreadPool();
@@ -71,7 +81,21 @@ public class BookingController {
         RunLog log = new RunLog();
         runs.put(runId, log);
 
-        runExecutor.submit(() -> executeWithLog(strategy, strategyName, log));
+        if (!bookingPermit.tryAcquire()) {
+            log.fail(ALREADY_ACTIVE_REASON);
+            webhookNotifier.notify(strategyName, log);
+            return Map.of("runId", runId);
+        }
+
+        try {
+            runExecutor.submit(() -> runWithPermit(strategy, strategyName, log));
+        } catch (RuntimeException e) {
+            // No worker exists to release the permit, so release on the submitting thread.
+            logger.error("Failed to submit booking run", e);
+            log.fail("Could not start booking run: executor rejected the task");
+            bookingPermit.release();
+            webhookNotifier.notify(strategyName, log);
+        }
 
         return Map.of("runId", runId);
     }
@@ -86,42 +110,66 @@ public class BookingController {
             throw new IllegalArgumentException("Unknown strategy: " + strategyName);
         }
         RunLog log = new RunLog();
-        executeWithLog(strategy, strategyName, log);
+
+        if (!bookingPermit.tryAcquire()) {
+            log.fail(ALREADY_ACTIVE_REASON);
+            webhookNotifier.notify(strategyName, log);
+            return log;
+        }
+
+        runWithPermit(strategy, strategyName, log);
         return log;
     }
 
-    private void executeWithLog(BookingStrategy strategy, String strategyName, RunLog log) {
+    /**
+     * Runs a booking that already holds the permit. The permit is released after booking
+     * work and status updates but before webhook network I/O, so webhook latency can never
+     * block the next run. Webhook notification happens exactly once per run.
+     */
+    private void runWithPermit(BookingStrategy strategy, String strategyName, RunLog log) {
+        try {
+            doBookingRun(strategy, strategyName, log);
+        } finally {
+            bookingPermit.release();
+            webhookNotifier.notify(strategyName, log);
+        }
+    }
+
+    private void doBookingRun(BookingStrategy strategy, String strategyName, RunLog log) {
+        long startedNanos = System.nanoTime();
+        boolean confirm = confirmBooking;
+        logger.info("Booking run starting: strategy={} mode={} startUtc={}",
+                strategyName, confirm ? "confirm" : "dry-run", Instant.now());
         try {
             log.append("Using strategy: " + strategyName);
 
-            log.append("=== Logging in ===");
+            log.append("\n=== Logging in ===");
             BetterApiClient.LoginResponse loginResponse = betterApiClient.login(username, password);
-            if (!"success".equals(loginResponse.status())) {
-                log.fail("Login failed!");
-                return;
-            }
-            log.append("Logged in as: " + loginResponse.user().first_name() + " " + loginResponse.user().last_name());
+            log.append("\nLogged in as: " + loginResponse.user().first_name() + " " + loginResponse.user().last_name());
 
-            List<BookingResult> results = bookingFlow.execute(betterApiClient, confirmBooking, log, strategy);
+            List<BookingResult> results = bookingFlow.execute(betterApiClient, confirm, log, strategy);
 
-            log.append("\n=== Results ===");
-            if (results.isEmpty()) {
-                log.append("No bookings made.");
-            } else {
-                for (BookingResult result : results) {
-                    log.appendf("  %s - %s | Cart: %s",
-                        result.time(),
-                        result.courtName(),
-                        result.cartResponse() != null ? result.cartResponse() : "dry-run");
-                }
+            log.append("\n\n=== Results ===");
+            for (BookingResult result : results) {
+                log.appendf("\n  %s - %s | %s",
+                    result.time(),
+                    result.courtName(),
+                    result.cartResponse() != null ? "BOOKED" : "dry-run");
             }
             log.complete();
         } catch (Exception e) {
             logger.error("Run failed", e);
-            log.fail(e.getMessage());
+            log.fail(safeReason(e));
         } finally {
-            webhookNotifier.notify(strategyName, log);
+            logger.info("Booking run finished: strategy={} status={} elapsedMs={}",
+                    strategyName, log.getStatus(), (System.nanoTime() - startedNanos) / 1_000_000);
         }
+    }
+
+    /** Failure text safe for the UI and webhook: never credentials, tokens, or response bodies. */
+    private String safeReason(Exception e) {
+        String message = e.getMessage();
+        return (message == null || message.isBlank()) ? e.getClass().getSimpleName() : message;
     }
 
     @GetMapping(value = "/{runId}/log", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

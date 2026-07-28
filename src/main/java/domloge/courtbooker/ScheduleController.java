@@ -3,7 +3,7 @@ package domloge.courtbooker;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.web.bind.annotation.*;
 
-import java.time.LocalDateTime;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
@@ -43,15 +43,20 @@ public class ScheduleController {
         return scheduleService.getHistory(id);
     }
 
+    /**
+     * Previews the next firing in the booking timezone, never the JVM default, and labels
+     * the result with an explicit zone so BST cannot be mistaken for UTC.
+     */
     @GetMapping("/next-run")
     public Map<String, Object> nextRun(@RequestParam("cron") String cron) {
         try {
             CronExpression expr = CronExpression.parse(cron);
-            LocalDateTime next = expr.next(LocalDateTime.now());
+            ZonedDateTime next = expr.next(ZonedDateTime.now(BookingStrategy.BOOKING_ZONE));
             if (next == null) {
                 return Map.of("valid", false, "error", "No upcoming execution");
             }
-            return Map.of("valid", true, "nextRun", next.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+            return Map.of("valid", true, "nextRun",
+                next.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")) + " " + BookingStrategy.BOOKING_ZONE);
         } catch (IllegalArgumentException e) {
             return Map.of("valid", false, "error", e.getMessage());
         }

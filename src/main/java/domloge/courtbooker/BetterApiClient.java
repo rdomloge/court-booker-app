@@ -1,17 +1,25 @@
 package domloge.courtbooker;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Client for the Better.org.uk booking API.
@@ -29,6 +37,12 @@ import java.util.List;
  *
  * <p>Note: Steps 1 and 2 do not require authentication. Steps 3 and 4 require login.</p>
  *
+ * <h2>HTTP semantics</h2>
+ * <p>Safe/idempotent operations (login, availability, slots, cart-get) are retried on
+ * transport failures, HTTP 429, and HTTP 5xx up to a bounded attempt count. Cart-add and
+ * checkout POSTs receive exactly one network send per invocation: a transport failure there
+ * is ambiguous (the server may have processed it) and must never be blindly retried.</p>
+ *
  * @see <a href="https://bookings.better.org.uk">Better Bookings Website</a>
  */
 @Service
@@ -36,65 +50,121 @@ public class BetterApiClient {
 
     private static final Logger logger = LoggerFactory.getLogger(BetterApiClient.class);
 
-    private static final String BASE_URL = "https://better-admin.org.uk/api";
-    private static final String LOGIN_URL = BASE_URL + "/auth/customer/login";
-    private static final String AVAILABILITY_URL = BASE_URL + "/activities/venue/%s/activity/%s/times?date=%s";
-    private static final String SLOTS_URL = BASE_URL + "/activities/venue/%s/activity/%s/slots?date=%s&start_time=%s&end_time=%s&composite_key=%s";
-    private static final String CART_ADD_URL = BASE_URL + "/activities/cart/add";
-    private static final String CART_URL = BASE_URL + "/activities/cart";
-    private static final String CHECKOUT_URL = BASE_URL + "/checkout/complete";
+    private static final String DEFAULT_BASE_URL = "https://better-admin.org.uk/api";
+    private static final String USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    private static final int DEFAULT_MAX_RETRIES = 3;
+    private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(3);
+    private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration DEFAULT_RETRY_DELAY = Duration.ofMillis(250);
+    private static final Duration MAX_RETRY_AFTER_DELAY = Duration.ofSeconds(1);
+
+    private final String loginUrl;
+    private final String availabilityUrl;
+    private final String slotsUrl;
+    private final String cartAddUrl;
+    private final String cartUrl;
+    private final String checkoutUrl;
+
+    private final int maxRetries;
+    private final Duration requestTimeout;
+    private final Duration retryDelay;
 
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
     private String authToken;
 
     /**
-     * Creates a new BetterApiClient with default HTTP client and JSON mapper configuration.
+     * Creates a new BetterApiClient with default HTTP client, JSON mapper, and retry settings.
      */
     public BetterApiClient() {
-        this.httpClient = HttpClient.newHttpClient();
+        this(DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES);
+    }
+
+    /**
+     * Creates a new BetterApiClient with a custom base URL (useful for testing).
+     */
+    public BetterApiClient(String baseUrl) {
+        this(baseUrl, DEFAULT_MAX_RETRIES);
+    }
+
+    /**
+     * Creates a new BetterApiClient with a custom base URL and retry count.
+     *
+     * @param baseUrl    the API base URL
+     * @param maxRetries maximum attempts for safe/idempotent requests, including the initial attempt
+     */
+    public BetterApiClient(String baseUrl, int maxRetries) {
+        this(baseUrl, maxRetries, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_RETRY_DELAY);
+    }
+
+    /**
+     * Full-control constructor for tests: short timeouts and a zero retry delay keep the
+     * suite from waiting real seconds between retries.
+     */
+    BetterApiClient(String baseUrl, int maxRetries, Duration connectTimeout, Duration requestTimeout, Duration retryDelay) {
+        if (maxRetries < 1) {
+            throw new IllegalArgumentException("maxRetries must be at least 1");
+        }
+        if (connectTimeout == null || connectTimeout.isZero() || connectTimeout.isNegative()) {
+            throw new IllegalArgumentException("connectTimeout must be greater than zero");
+        }
+        if (requestTimeout == null || requestTimeout.isZero() || requestTimeout.isNegative()) {
+            throw new IllegalArgumentException("requestTimeout must be greater than zero");
+        }
+        if (retryDelay == null || retryDelay.isNegative()) {
+            throw new IllegalArgumentException("retryDelay must be zero or greater");
+        }
+        this.httpClient = HttpClient.newBuilder().connectTimeout(connectTimeout).build();
         this.objectMapper = new ObjectMapper();
         this.objectMapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        this.maxRetries = maxRetries;
+        this.requestTimeout = requestTimeout;
+        this.retryDelay = retryDelay;
+        this.loginUrl = baseUrl + "/auth/customer/login";
+        this.availabilityUrl = baseUrl + "/activities/venue/%s/activity/%s/v2/times?date=%s";
+        this.slotsUrl = baseUrl + "/activities/venue/%s/activity/%s/v2/slots?date=%s&start_time=%s&end_time=%s&composite_key=%s";
+        this.cartAddUrl = baseUrl + "/activities/cart/add";
+        this.cartUrl = baseUrl + "/activities/cart";
+        this.checkoutUrl = baseUrl + "/checkout/complete";
     }
 
     /**
      * Authenticates with the Better API and stores the session token.
      *
-     * <p>On successful login, the auth token is stored internally and used for
-     * subsequent authenticated requests (e.g., {@link #addToCart}).</p>
+     * <p>Any previously held token is discarded before the attempt; a failed login never
+     * leaves a stale token behind. A non-success body is an exception, not a nominal return.</p>
      *
      * @param username the user's email address
      * @param password the user's password
      * @return the login response containing user details and token on success
-     * @throws Exception if the HTTP request fails or response cannot be parsed
+     * @throws BetterApiException if the HTTP status or response body indicates failure
+     * @throws IOException        if the request fails at the transport level after retries
      */
     public LoginResponse login(String username, String password) throws Exception {
+        this.authToken = null;
+
         String jsonPayload = String.format("{\"username\":\"%s\",\"password\":\"%s\"}", username, password);
 
-        logger.debug("POST to: {}", LOGIN_URL);
-        logger.debug("Payload: {}", jsonPayload);
-
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(LOGIN_URL))
+        HttpRequest request = baseRequest(loginUrl)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .header("Origin", "https://bookings.better.org.uk")
-            .header("Referer", "https://bookings.better.org.uk/")
             .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
             .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = send(request, "login", true);
+        requireSuccess(response, "login");
+        LoginResponse loginResponse = parse(response, LoginResponse.class, "login");
 
-        logger.debug("Response status: {}", response.statusCode());
-        logger.debug("Response body: {}", response.body());
-
-        LoginResponse loginResponse = objectMapper.readValue(response.body(), LoginResponse.class);
-
-        if (loginResponse != null && "success".equals(loginResponse.status())) {
-            this.authToken = loginResponse.token();
+        if (loginResponse == null
+                || !"success".equals(loginResponse.status())
+                || loginResponse.token() == null
+                || loginResponse.token().isBlank()
+                || loginResponse.user() == null) {
+            throw new BetterApiException("login", response.statusCode(), response.body(), "login response was not successful");
         }
 
+        this.authToken = loginResponse.token();
         return loginResponse;
     }
 
@@ -107,37 +177,30 @@ public class BetterApiClient {
      * <p>Does not require authentication, but including a bearer token allows
      * fetching availability further into the future.</p>
      *
+     * <p>A pre-opening HTTP 422 surfaces as {@link BetterApiException} with status 422;
+     * the caller decides whether that is retryable (it is, until the opening deadline).</p>
+     *
      * @param venue    the venue slug (e.g., "basingstoke-sports-centre")
      * @param activity the activity slug (e.g., "badminton-40min")
      * @param date     the date to check availability for
      * @return response containing list of available time slots
-     * @throws Exception if the HTTP request fails or response cannot be parsed
      */
     public AvailabilityResponse getAvailability(String venue, String activity, LocalDate date) throws Exception {
-        String url = String.format(AVAILABILITY_URL, venue, activity, date.toString());
+        String url = String.format(availabilityUrl, venue, activity, date.toString());
 
-        logger.debug("GET: {}", url);
-
-        HttpRequest.Builder builder = HttpRequest.newBuilder()
-            .uri(URI.create(url))
-            .header("Accept", "application/json")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .header("Origin", "https://bookings.better.org.uk")
-            .header("Referer", "https://bookings.better.org.uk/")
-            .GET();
-
+        HttpRequest.Builder builder = baseRequest(url).GET();
         if (authToken != null) {
             builder.header("Authorization", "Bearer " + authToken);
         }
 
-        HttpRequest request = builder.build();
+        HttpResponse<String> response = send(builder.build(), "availability", true);
+        requireSuccess(response, "availability");
+        AvailabilityResponse availability = parse(response, AvailabilityResponse.class, "availability");
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-
-        logger.debug("Response status: {}", response.statusCode());
-        logger.debug("Response body: {}", response.body());
-
-        return objectMapper.readValue(response.body(), AvailabilityResponse.class);
+        if (availability == null || availability.data() == null) {
+            throw new BetterApiException("availability", response.statusCode(), response.body(), "availability response has no data");
+        }
+        return availability;
     }
 
     /**
@@ -157,48 +220,42 @@ public class BetterApiClient {
      * @param endTime      the slot end time in 24-hour format (e.g., "17:40")
      * @param compositeKey the composite key from the parent {@link TimeSlot}
      * @return response containing list of available courts for the time slot
-     * @throws Exception if the HTTP request fails or response cannot be parsed
      */
     public SlotsResponse getSlots(String venue, String activity, String date, String startTime, String endTime, String compositeKey) throws Exception {
-        String url = String.format(SLOTS_URL, venue, activity, date, startTime, endTime, compositeKey);
+        String url = String.format(slotsUrl, venue, activity, date, startTime, endTime, compositeKey);
 
-        logger.debug("GET: {}", url);
-
-        HttpRequest.Builder builder = HttpRequest.newBuilder()
-            .uri(URI.create(url))
-            .header("Accept", "application/json")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .header("Origin", "https://bookings.better.org.uk")
-            .header("Referer", "https://bookings.better.org.uk/")
-            .GET();
-
+        HttpRequest.Builder builder = baseRequest(url).GET();
         if (authToken != null) {
             builder.header("Authorization", "Bearer " + authToken);
         }
 
-        HttpRequest request = builder.build();
+        HttpResponse<String> response = send(builder.build(), "slots", true);
+        requireSuccess(response, "slots");
+        SlotsResponse slots = parse(response, SlotsResponse.class, "slots");
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-
-        logger.debug("Response status: {}", response.statusCode());
-        logger.debug("Response body: {}", response.body());
-
-        return objectMapper.readValue(response.body(), SlotsResponse.class);
+        if (slots == null || slots.data() == null) {
+            throw new BetterApiException("slots", response.statusCode(), response.body(), "slots response has no data");
+        }
+        return slots;
     }
 
     /**
      * Adds a court booking to the shopping cart.
      *
-     * <p>This is the third step in the booking flow. Requires prior authentication via
-     * {@link #login}. After adding to cart, the booking must be confirmed/checked out
-     * separately to complete the reservation.</p>
+     * <p>Sends exactly one POST. Any non-2xx HTTP response throws {@link BetterApiException}
+     * and is never safe grounds for fallback. For HTTP 2xx, the application body is inspected:
+     * only the exact combination of null {@code data}, a non-blank {@code message}, and an
+     * embedded status of 404/409/410 throws {@link CourtUnavailableException} (a confirmed
+     * application-level race loss with no cart side effect claimed). Every other body error
+     * throws {@link BetterApiException} and is fatal to fallback.</p>
      *
      * <p>Requires authentication.</p>
      *
      * @param slot the court slot to book, obtained from {@link #getSlots}
-     * @return response containing cart details including item count and total price
-     * @throws IllegalStateException if not logged in (call {@link #login} first)
-     * @throws Exception if the HTTP request fails or response cannot be parsed
+     * @return response containing cart details on success
+     * @throws IllegalStateException     if not logged in (call {@link #login} first)
+     * @throws CourtUnavailableException if Better reports the exact application-level unavailable shape
+     * @throws BetterApiException        for every other HTTP or body failure
      */
     public CartResponse addToCart(CourtSlot slot) throws Exception {
         if (authToken == null) {
@@ -206,31 +263,37 @@ public class BetterApiClient {
         }
 
         String jsonPayload = String.format(
-            "{\"items\":[{\"id\":%d,\"type\":\"activity\",\"pricing_option_id\":%d,\"apply_benefit\":true,\"activity_restriction_ids\":[]}],\"membership_user_id\":null,\"selected_user_id\":null}",
+            "{\"items\":[{\"id\":\"%s\",\"type\":\"purchasableOccurrence\",\"pricing_option_id\":%d,\"apply_benefit\":true,\"activity_restriction_ids\":[]}],\"membership_user_id\":null,\"selected_user_id\":null}",
             slot.id(),
             slot.pricing_option_id()
         );
 
-        logger.debug("POST to: {}", CART_ADD_URL);
-        logger.debug("Payload: {}", jsonPayload);
-
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(CART_ADD_URL))
+        HttpRequest request = baseRequest(cartAddUrl)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
             .header("Authorization", "Bearer " + authToken)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .header("Origin", "https://bookings.better.org.uk")
-            .header("Referer", "https://bookings.better.org.uk/")
             .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
             .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = send(request, "cart-add", false);
+        requireSuccess(response, "cart-add");
+        CartResponse cart = parse(response, CartResponse.class, "cart-add");
 
-        logger.debug("Response status: {}", response.statusCode());
-        logger.debug("Response body: {}", response.body());
+        if (cart != null
+                && cart.data() != null
+                && (cart.message() == null || cart.message().isBlank())
+                && cart.status() == null) {
+            return cart;
+        }
 
-        return objectMapper.readValue(response.body(), CartResponse.class);
+        if (cart != null
+                && cart.data() == null
+                && cart.message() != null && !cart.message().isBlank()
+                && cart.status() != null
+                && (cart.status() == 404 || cart.status() == 409 || cart.status() == 410)) {
+            throw new CourtUnavailableException(cart.status(), "cart-add reports the court is no longer available");
+        }
+
+        throw new BetterApiException("cart-add", response.statusCode(), response.body(), "cart-add response body indicates failure");
     }
 
     /**
@@ -240,42 +303,37 @@ public class BetterApiClient {
      *
      * @return the cart details including items and itemHash
      * @throws IllegalStateException if not logged in
-     * @throws Exception if the HTTP request fails or response cannot be parsed
      */
     public CartDetailsResponse getCart() throws Exception {
         if (authToken == null) {
             throw new IllegalStateException("Must be logged in to get cart");
         }
 
-        logger.debug("GET: {}", CART_URL);
-
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(CART_URL))
-            .header("Accept", "application/json")
+        HttpRequest request = baseRequest(cartUrl)
             .header("Authorization", "Bearer " + authToken)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .header("Origin", "https://bookings.better.org.uk")
-            .header("Referer", "https://bookings.better.org.uk/")
             .GET()
             .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = send(request, "cart-get", true);
+        requireSuccess(response, "cart-get");
+        CartDetailsResponse cart = parse(response, CartDetailsResponse.class, "cart-get");
 
-        logger.debug("Response status: {}", response.statusCode());
-        logger.debug("Response body: {}", response.body());
-
-        return objectMapper.readValue(response.body(), CartDetailsResponse.class);
+        if (cart == null || cart.data() == null) {
+            throw new BetterApiException("cart-get", response.statusCode(), response.body(), "cart response has no data");
+        }
+        return cart;
     }
 
     /**
      * Completes the checkout process.
+     *
+     * <p>Sends exactly one POST; a transport failure is ambiguous and is never retried.</p>
      *
      * <p>Requires authentication.</p>
      *
      * @param itemHash the itemHash from the cart response
      * @return the checkout response containing the order ID
      * @throws IllegalStateException if not logged in
-     * @throws Exception if the HTTP request fails or response cannot be parsed
      */
     public CheckoutResponse completeCheckout(String itemHash) throws Exception {
         if (authToken == null) {
@@ -287,61 +345,99 @@ public class BetterApiClient {
             itemHash
         );
 
-        logger.debug("POST to: {}", CHECKOUT_URL);
-        logger.debug("Payload: {}", jsonPayload);
-
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(CHECKOUT_URL))
+        HttpRequest request = baseRequest(checkoutUrl)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
             .header("Authorization", "Bearer " + authToken)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .header("Origin", "https://bookings.better.org.uk")
-            .header("Referer", "https://bookings.better.org.uk/")
             .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
             .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = send(request, "checkout", false);
+        requireSuccess(response, "checkout");
+        CheckoutResponse checkout = parse(response, CheckoutResponse.class, "checkout");
 
-        logger.debug("Response status: {}", response.statusCode());
-        logger.debug("Response body: {}", response.body());
-
-        return objectMapper.readValue(response.body(), CheckoutResponse.class);
+        if (checkout == null || checkout.complete_order_id() <= 0) {
+            throw new BetterApiException("checkout", response.statusCode(), response.body(), "checkout response has no order id");
+        }
+        return checkout;
     }
 
     /**
-     * Verifies the cart contents match expectations, then completes checkout.
+     * Verifies the cart contains exactly the selected court booking, then completes checkout.
      *
-     * @param expectedBenefit the expected benefit_applied string (e.g., "Daily Racquets")
+     * <p>Every invariant is checked before the checkout POST; a mismatch aborts without
+     * sending it. The cart item hash is used but never logged.</p>
+     *
+     * @param expectedBenefit  the expected benefit_applied string (e.g., "Daily Racquets")
      * @param expectedRawPrice the expected raw price value (e.g., 0)
-     * @param log the run log to append progress to
+     * @param expectedCourt    the court slot that was added to the cart
+     * @param log              the run log to append progress to
      * @return the checkout response
-     * @throws Exception if verification fails or the HTTP requests fail
+     * @throws BetterApiException if the cart does not match the selected court exactly
      */
-    public CheckoutResponse checkout(String expectedBenefit, int expectedRawPrice, RunLog log) throws Exception {
+    public CheckoutResponse checkout(String expectedBenefit, int expectedRawPrice, CourtSlot expectedCourt, RunLog log) throws Exception {
         log.append("\n=== Fetching cart for verification ===");
-        CartDetailsResponse cart = getCart();
+        CartDetails details = getCart().data();
 
-        if (cart.data().items() == null || cart.data().items().isEmpty()) {
-            throw new RuntimeException("Cart is empty - nothing to checkout");
+        if (details.item_count() == null || details.item_count() != 1) {
+            throw new BetterApiException("checkout", -1, null,
+                "cart item_count is " + details.item_count() + "; expected exactly 1");
+        }
+        List<CartItem> items = details.items();
+        if (items == null || items.size() != 1) {
+            throw new BetterApiException("checkout", -1, null,
+                "cart items list " + (items == null ? "is missing" : "has " + items.size() + " entries") + "; expected exactly 1");
+        }
+        CartItem item = items.get(0);
+        CartableResource resource = item.cartable_resource();
+        if (resource == null) {
+            throw new BetterApiException("checkout", -1, null, "cart item has no cartable_resource to verify identity");
         }
 
-        for (CartItem item : cart.data().items()) {
-            if (!expectedBenefit.equals(item.price().benefit_applied())) {
-                throw new RuntimeException(String.format(
-                    "Cart verification failed: expected benefit '%s' but got '%s' for item: %s",
-                    expectedBenefit, item.price().benefit_applied(), item.name()));
-            }
-            if (item.price().raw() != expectedRawPrice) {
-                throw new RuntimeException(String.format(
-                    "Cart verification failed: expected raw price %d but got %d for item: %s",
-                    expectedRawPrice, item.price().raw(), item.name()));
-            }
-            log.appendf("  Verified: %s | benefit=%s | raw=%d", item.name(), item.price().benefit_applied(), item.price().raw());
+        String cartLocationId = resource.location() == null ? null : resource.location().id();
+        String expectedLocationId = expectedCourt.location() == null ? null : expectedCourt.location().id();
+        if (cartLocationId == null || !cartLocationId.equals(expectedLocationId)) {
+            throw new BetterApiException("checkout", -1, null,
+                String.format("cart location id '%s' does not match selected court '%s'", cartLocationId, expectedLocationId));
         }
 
-        String itemHash = cart.data().itemHash();
-        log.append("Item hash: " + itemHash);
+        String cartDate = resource.date() == null ? null : resource.date().raw();
+        String expectedDate = expectedCourt.date() == null ? null : expectedCourt.date().raw();
+        if (cartDate == null || !cartDate.equals(expectedDate)) {
+            throw new BetterApiException("checkout", -1, null,
+                String.format("cart date '%s' does not match selected court '%s'", cartDate, expectedDate));
+        }
+
+        String cartStart = resource.starts_at() == null ? null : resource.starts_at().format_24_hour();
+        String expectedStart = expectedCourt.starts_at() == null ? null : expectedCourt.starts_at().format_24_hour();
+        if (cartStart == null || !cartStart.equals(expectedStart)) {
+            throw new BetterApiException("checkout", -1, null,
+                String.format("cart start time '%s' does not match selected court '%s'", cartStart, expectedStart));
+        }
+
+        String cartEnd = resource.ends_at() == null ? null : resource.ends_at().format_24_hour();
+        String expectedEnd = expectedCourt.ends_at() == null ? null : expectedCourt.ends_at().format_24_hour();
+        if (cartEnd == null || !cartEnd.equals(expectedEnd)) {
+            throw new BetterApiException("checkout", -1, null,
+                String.format("cart end time '%s' does not match selected court '%s'", cartEnd, expectedEnd));
+        }
+
+        if (item.price() == null || !Objects.equals(expectedBenefit, item.price().benefit_applied())) {
+            throw new BetterApiException("checkout", -1, null,
+                String.format("cart benefit '%s' does not match expected '%s'",
+                    item.price() == null ? null : item.price().benefit_applied(), expectedBenefit));
+        }
+        if (item.price().raw() != expectedRawPrice) {
+            throw new BetterApiException("checkout", -1, null,
+                String.format("cart raw price %d does not match expected %d", item.price().raw(), expectedRawPrice));
+        }
+
+        String itemHash = details.itemHash();
+        if (itemHash == null || itemHash.isBlank()) {
+            throw new BetterApiException("checkout", -1, null, "cart itemHash is missing");
+        }
+
+        log.appendf("Verified cart: 1 item | %s | benefit=%s | raw=%d",
+            item.name(), item.price().benefit_applied(), item.price().raw());
 
         log.append("\n=== Completing checkout ===");
         CheckoutResponse response = completeCheckout(itemHash);
@@ -366,6 +462,122 @@ public class BetterApiClient {
      */
     public boolean isAuthenticated() {
         return authToken != null;
+    }
+
+    private HttpRequest.Builder baseRequest(String url) {
+        return HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(requestTimeout)
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .header("Origin", "https://bookings.better.org.uk")
+            .header("Referer", "https://bookings.better.org.uk/");
+    }
+
+    /**
+     * Sends a request, retrying only when the operation is declared safe and the failure is
+     * transient: IOException (including timeouts), HTTP 429, or HTTP 5xx. All other responses
+     * are returned to the status validator after at most {@code maxRetries} attempts. There is
+     * no sleep after the final attempt. Never-retry operations get exactly one network send.
+     */
+    private HttpResponse<String> send(HttpRequest request, String operation, boolean safeToRetry)
+            throws IOException, InterruptedException {
+        int maxAttempts = safeToRetry ? maxRetries : 1;
+        try {
+            for (int attempt = 1; ; attempt++) {
+                long startedNanos = System.nanoTime();
+                Instant requestStart = Instant.now();
+                Duration delay;
+                try {
+                    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                    long elapsedMillis = (System.nanoTime() - startedNanos) / 1_000_000;
+                    logAttempt(operation, attempt, response, requestStart, elapsedMillis);
+
+                    int status = response.statusCode();
+                    boolean retryableStatus = status == 429 || (status >= 500 && status <= 599);
+                    if (!retryableStatus || attempt >= maxAttempts) {
+                        return response;
+                    }
+                    delay = status == 429 ? retryAfterDelay(response) : retryDelay;
+                } catch (IOException e) {
+                    long elapsedMillis = (System.nanoTime() - startedNanos) / 1_000_000;
+                    logger.info("http op={} attempt={} status=- elapsedMs={} transportError={}",
+                        operation, attempt, elapsedMillis, e.getClass().getSimpleName());
+                    if (attempt >= maxAttempts) {
+                        throw e;
+                    }
+                    delay = retryDelay;
+                }
+                if (delay.toMillis() > 0) {
+                    Thread.sleep(delay.toMillis());
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+    }
+
+    /** Accepts only HTTP 2xx; every other status becomes a typed exception carrying the body. */
+    private void requireSuccess(HttpResponse<String> response, String operation) throws BetterApiException {
+        int status = response.statusCode();
+        if (status < 200 || status > 299) {
+            throw new BetterApiException(operation, status, response.body());
+        }
+    }
+
+    private <T> T parse(HttpResponse<String> response, Class<T> type, String operation) throws BetterApiException {
+        try {
+            return objectMapper.readValue(response.body(), type);
+        } catch (JsonProcessingException e) {
+            throw new BetterApiException(operation, response.statusCode(), response.body(), "malformed response body");
+        }
+    }
+
+    private Duration retryAfterDelay(HttpResponse<String> response) {
+        Optional<String> header = response.headers().firstValue("Retry-After");
+        if (header.isEmpty()) {
+            return retryDelay;
+        }
+        try {
+            long seconds = Long.parseLong(header.get().trim());
+            if (seconds < 0) {
+                return retryDelay;
+            }
+            Duration parsed = Duration.ofSeconds(seconds);
+            return parsed.compareTo(MAX_RETRY_AFTER_DELAY) > 0 ? MAX_RETRY_AFTER_DELAY : parsed;
+        } catch (NumberFormatException e) {
+            return retryDelay;
+        }
+    }
+
+    private void logAttempt(String operation, int attempt, HttpResponse<String> response, Instant requestStart, long elapsedMillis) {
+        Long offsetMillis = estimateServerOffsetMillis(response, requestStart, elapsedMillis);
+        logger.info("http op={} attempt={} status={} elapsedMs={} serverOffsetMs={}",
+            operation, attempt, response.statusCode(), elapsedMillis,
+            offsetMillis == null ? "unknown" : offsetMillis);
+    }
+
+    /**
+     * Estimates the Better server clock offset from the HTTP Date header: the header instant
+     * minus the local midpoint of the request. HTTP Date has one-second precision, so the
+     * value is diagnostic only, never authoritative clock synchronization. Parsing failure
+     * must never fail a booking request.
+     */
+    private Long estimateServerOffsetMillis(HttpResponse<String> response, Instant requestStart, long elapsedMillis) {
+        try {
+            Optional<String> dateHeader = response.headers().firstValue("Date");
+            if (dateHeader.isEmpty()) {
+                logger.debug("No Date header on {} response", response.uri());
+                return null;
+            }
+            Instant serverDate = ZonedDateTime.parse(dateHeader.get(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            Instant localMidpoint = requestStart.plusMillis(elapsedMillis / 2);
+            return Duration.between(localMidpoint, serverDate).toMillis();
+        } catch (Exception e) {
+            logger.debug("Unparseable Date header: {}", e.getMessage());
+            return null;
+        }
     }
 
     /**
@@ -447,6 +659,13 @@ public class BetterApiClient {
         String formatted_amount
     ) {}
 
+    public record PriceNew(
+        boolean benefit_applied,
+        boolean package_applied,
+        String formatted,
+        int raw
+    ) {}
+
     public record ActionToShow(
         String status,
         String reason
@@ -460,38 +679,68 @@ public class BetterApiClient {
     /**
      * An individual court/resource available for booking.
      *
-     * @param id                unique identifier for this court slot, used in {@link #addToCart}
-     * @param name              activity name
-     * @param category_slug     activity category identifier
-     * @param duration          duration string (e.g., "40min")
-     * @param location          court location details (name, slug, etc.)
-     * @param price             pricing information
-     * @param starts_at         slot start time
-     * @param ends_at           slot end time
-     * @param venue_name        human-readable venue name
-     * @param pricing_option_id pricing option ID, used in {@link #addToCart}
-     * @param cart_type         cart item type (typically "activity")
-     * @param composite_key     parent time slot's composite key
-     * @param spaces            available spaces (typically 1 for a court)
-     * @param capacity          total capacity
-     * @param action_to_show    booking status ("BOOK" if available)
+     * @param id                        unique identifier for this court slot, used in {@link #addToCart}
+     * @param name                      activity name
+     * @param category_slug             activity category identifier
+     * @param duration                  duration string (e.g., "40min")
+     * @param location                  court location details (name, slug, etc.)
+     * @param slot_display_location     human-readable court display string
+     * @param price                     pricing information
+     * @param starts_at                 slot start time
+     * @param ends_at                   slot end time
+     * @param last_bookable_at          latest time to book
+     * @param venue_name                human-readable venue name
+     * @param pricing_option_id         pricing option ID, used in {@link #addToCart}
+     * @param cart_type                 cart item type (typically "activity")
+     * @param composite_key             parent time slot's composite key
+     * @param bookings_count            number of existing bookings
+     * @param spaces                    available spaces (typically 1 for a court)
+     * @param capacity                  total capacity
+     * @param action_to_show            booking status ("BOOK" if available)
+     * @param waitlist_id               waitlist identifier if applicable
+     * @param benefit_available         benefit that can be applied (e.g., "Daily Racquets")
+     * @param root_activity_category    nested activity category details
+     * @param date                      date information object
+     * @param instructors               list of instructors
+     * @param pre_booking_notice        pre-booking notice text
+     * @param restrictions              booking restriction details
+     * @param has_pre_purchase_restrictions whether pre-purchase restrictions apply
+     * @param requires_induction        whether induction is required
+     * @param restriction_ids           list of restriction IDs
+     * @param tags                      activity tags
+     * @param allows_anonymous_bookings whether anonymous booking is permitted
      */
     public record CourtSlot(
-        long id,
+        String id,
         String name,
         String category_slug,
         String duration,
         Location location,
+        String slot_display_location,
         SlotPrice price,
         TimeFormat starts_at,
         TimeFormat ends_at,
+        TimeFormat last_bookable_at,
         String venue_name,
         int pricing_option_id,
         String cart_type,
         String composite_key,
+        int bookings_count,
         int spaces,
         int capacity,
-        ActionToShow action_to_show
+        ActionToShow action_to_show,
+        String waitlist_id,
+        String benefit_available,
+        RootActivityCategory root_activity_category,
+        SlotDate date,
+        List<Object> instructors,
+        String pre_booking_notice,
+        Restrictions restrictions,
+        boolean has_pre_purchase_restrictions,
+        boolean requires_induction,
+        List<Object> restriction_ids,
+        List<Object> tags,
+        boolean allows_anonymous_bookings
     ) {}
 
     public record Location(
@@ -501,6 +750,41 @@ public class BetterApiClient {
         String slug,
         long venue_id,
         String venue_slug
+    ) {}
+
+    public record RootActivityCategory(
+        boolean v2,
+        String id,
+        String v2Id,
+        String name,
+        String slug,
+        String v2_slug,
+        String v1_slug,
+        String path,
+        Object v1_type,
+        Object v2_type,
+        String allocation_strategy,
+        String image,
+        String parent_slug,
+        boolean has_children,
+        boolean is_root
+    ) {}
+
+    public record SlotDate(
+        String raw,
+        String raw_pretty,
+        String day_pretty,
+        String date_pretty,
+        String full_date_pretty,
+        String full_date,
+        String difference,
+        String tz
+    ) {}
+
+    public record Restrictions(
+        Object pre_waiver,
+        Object pre_induction,
+        Object criteria
     ) {}
 
     public record SlotPrice(
@@ -515,7 +799,7 @@ public class BetterApiClient {
      *
      * @param message error message if request failed, null on success
      * @param data    cart details including items, total, and available credits
-     * @param status  HTTP-like status code for errors (e.g., 401, 404), null on success
+     * @param status  application-level status code for errors (e.g., 404, 409), null on success
      */
     public record CartResponse(
         String message,
@@ -526,12 +810,17 @@ public class BetterApiClient {
     /** Response from GET /api/activities/cart. */
     public record CartDetailsResponse(CartDetails data) {}
 
+    /**
+     * Cart contents. {@code item_count} is a nullable Integer so that a malformed cart
+     * response with a missing count is distinguishable from a genuinely empty cart —
+     * Jackson's primitive default of 0 must never make a broken cart look empty.
+     */
     public record CartDetails(
         long id,
         String source,
         int total,
         String formattedTotal,
-        int item_count,
+        Integer item_count,
         List<CartItem> items,
         String itemHash
     ) {}
@@ -539,7 +828,19 @@ public class BetterApiClient {
     public record CartItem(
         long id,
         String name,
-        CartItemPrice price
+        CartItemPrice price,
+        CartableResource cartable_resource
+    ) {}
+
+    /**
+     * The booked resource attached to a cart item, carrying the identity fields needed to
+     * verify the cart holds exactly the selected court before checkout.
+     */
+    public record CartableResource(
+        Location location,
+        SlotDate date,
+        TimeFormat starts_at,
+        TimeFormat ends_at
     ) {}
 
     public record CartItemPrice(
@@ -552,6 +853,6 @@ public class BetterApiClient {
     /** Response from POST /api/checkout/complete. */
     public record CheckoutResponse(
         long complete_order_id,
-        List<Object> informational_cards
+        List<Object> information_cards
     ) {}
 }

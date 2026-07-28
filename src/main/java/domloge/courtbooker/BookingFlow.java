@@ -1,216 +1,456 @@
 package domloge.courtbooker;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
-import java.util.stream.Collectors;
+import java.util.Set;
+import java.util.function.LongSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+/**
+ * Opening-aware booking state machine.
+ *
+ * <p>A run polls availability through Better's release boundary on one shared monotonic
+ * timeout, attempts courts serially in priority order, falls back to alternatives only
+ * after a confirmed no-effect race loss, books at most one slot, and checks out exactly
+ * once after a validated cart-add success.</p>
+ *
+ * <p>The shared timeout prevents starting new work after expiry; one already in-flight
+ * HTTP request may complete after the nominal deadline because it carries its own bounded
+ * request timeout.</p>
+ */
 @Service
 public class BookingFlow {
 
-    @Value("${booking.venue:basingstoke-sports-centre}")
-    private String venue;
+    private static final Logger logger = LoggerFactory.getLogger(BookingFlow.class);
 
-    @Value("${booking.activity:badminton-40min}")
-    private String activity;
+    private static final Pattern COURT_NUMBER = Pattern.compile("\\bcourt\\s*(\\d+)\\b", Pattern.CASE_INSENSITIVE);
 
-    private static final long RETRY_INTERVAL_MS = 3000;
-    private static final long RETRY_TIMEOUT_MS = 2 * 60 * 1000;
-    private static final String RETRYABLE_MESSAGE = "The date should be within the valid days you are able to view";
+    private final String venue;
+    private final String activity;
+    private final Duration pollInterval;
+    private final Duration retryWindow;
+    private final LongSupplier nanoTime;
+    private final Sleeper sleeper;
 
-    public List<BookingResult> execute(BetterApiClient client, boolean confirm, RunLog log,
-                                       BookingStrategy strategy) {
-        List<BookingResult> results = new ArrayList<>();
-        LocalDate targetDate = strategy.targetDate();
+    /** Sleeps for a duration; test implementations advance a fake clock instead of waiting. */
+    @FunctionalInterface
+    interface Sleeper {
+        void sleep(Duration duration) throws InterruptedException;
+    }
 
+    @Autowired
+    public BookingFlow(
+            @Value("${booking.venue:basingstoke-sports-centre}") String venue,
+            @Value("${booking.activity:badminton-40min}") String activity,
+            @Value("${booking.opening.poll-interval:500ms}") Duration pollInterval,
+            @Value("${booking.opening.retry-window:2m}") Duration retryWindow) {
+        this(venue, activity, pollInterval, retryWindow,
+             System::nanoTime,
+             duration -> Thread.sleep(duration.toMillis()));
+    }
+
+    BookingFlow(String venue, String activity, Duration pollInterval, Duration retryWindow,
+                LongSupplier nanoTime, Sleeper sleeper) {
+        if (pollInterval == null || pollInterval.toMillis() < 1) {
+            throw new IllegalArgumentException("booking.opening.poll-interval must be at least 1ms");
+        }
+        if (retryWindow == null || retryWindow.compareTo(pollInterval) < 0) {
+            throw new IllegalArgumentException("booking.opening.retry-window must not be shorter than the poll interval");
+        }
         try {
-            log.append("=== " + strategy.getName() + " ===");
-            log.append("Target date: " + targetDate);
-
-            List<BetterApiClient.TimeSlot> selectedSlots = fetchAndSelectSlots(client, log, targetDate, strategy);
-            if (selectedSlots.isEmpty()) {
-                log.append("\nNo suitable slots available.");
-                return results;
-            }
-
-            List<BetterApiClient.CourtSlot> courtsToBook = selectCourts(client, log, targetDate, selectedSlots);
-            if (courtsToBook.isEmpty()) {
-                log.append("\nNo courts available to book.");
-                return results;
-            }
-
-            if (confirm) {
-                bookCourts(client, log, courtsToBook, results);
-            } else {
-                dryRun(log, targetDate, courtsToBook, results);
-            }
-        } catch (Exception e) {
-            log.fail("Strategy error: " + e.getMessage());
+            retryWindow.toNanos();
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("booking.opening.retry-window must be below 2^63 nanoseconds");
         }
-
-        return results;
+        this.venue = venue;
+        this.activity = activity;
+        this.pollInterval = pollInterval;
+        this.retryWindow = retryWindow;
+        this.nanoTime = nanoTime;
+        this.sleeper = sleeper;
     }
 
-    private List<BetterApiClient.TimeSlot> fetchAndSelectSlots(BetterApiClient client, RunLog log,
-                                                                LocalDate targetDate, BookingStrategy strategy) throws Exception {
-        log.append("\n=== Fetching availability ===");
+    /**
+     * Executes one booking run. Failures propagate to the caller, which owns final run
+     * status; an unbookable run throws {@link BookingUnavailableException} rather than
+     * returning an empty, falsely "completed" result.
+     */
+    public List<BookingResult> execute(BetterApiClient client, boolean confirm, RunLog log,
+                                       BookingStrategy strategy) throws Exception {
+        LocalDate targetDate = strategy.targetDate();
+        log.append("=== " + strategy.getName() + " ===");
+        log.append("\nTarget date: " + targetDate);
 
-        BetterApiClient.AvailabilityResponse availability = fetchAvailabilityWithRetry(client, log, targetDate);
-
-        Map<String, BetterApiClient.TimeSlot> slotsByTime = availability.data().stream()
-            .collect(Collectors.toMap(
-                s -> s.starts_at().format_24_hour(),
-                Function.identity(),
-                (a, b) -> a
-            ));
-
-        log.append("\nAll time slots:");
-        for (BetterApiClient.TimeSlot slot : availability.data()) {
-            String status = slot.action_to_show() != null && slot.action_to_show().status() != null
-                ? slot.action_to_show().status() : "FULL";
-            log.appendf("  %s - %s | Spaces: %d | %s",
-                slot.starts_at().format_24_hour(),
-                slot.ends_at().format_24_hour(),
-                slot.spaces(),
-                status);
+        if (confirm) {
+            preflightEmptyCart(client, log);
         }
 
-        List<BetterApiClient.TimeSlot> selectedSlots = strategy.selectSlots(slotsByTime);
+        Deadline deadline = new Deadline(nanoTime.getAsLong(), retryWindow.toNanos());
+        RunState state = new RunState();
 
-        if (!selectedSlots.isEmpty()) {
-            log.append("\nSelected slots:");
-            for (BetterApiClient.TimeSlot slot : selectedSlots) {
-                log.appendf("  %s - %s",
-                    slot.starts_at().format_24_hour(),
-                    slot.ends_at().format_24_hour());
-            }
+        if (confirm) {
+            return executeLive(client, log, strategy, targetDate, deadline, state);
         }
-
-        return selectedSlots;
+        return executeDryRun(client, log, strategy, targetDate, deadline, state);
     }
 
-    private BetterApiClient.AvailabilityResponse fetchAvailabilityWithRetry(BetterApiClient client, RunLog log,
-                                                                            LocalDate targetDate) throws Exception {
-        long deadline = System.currentTimeMillis() + RETRY_TIMEOUT_MS;
-        int attempt = 0;
+    /**
+     * Confirmed runs must start from a provably empty cart. Missing or inconsistent cart
+     * fields are treated as unsafe, never as empty; stale contents are not deleted here.
+     */
+    private void preflightEmptyCart(BetterApiClient client, RunLog log) throws Exception {
+        log.append("\n=== Verifying cart is empty before booking ===");
+        BetterApiClient.CartDetails details = client.getCart().data();
+        String reason = describeCartNotDefinitelyEmpty(details);
+        if (reason != null) {
+            throw new BetterApiException("cart-preflight", -1, null,
+                reason + "; aborting run without touching the cart");
+        }
+        log.append("\nCart verified empty.");
+    }
+
+    private List<BookingResult> executeLive(BetterApiClient client, RunLog log, BookingStrategy strategy,
+                                            LocalDate targetDate, Deadline deadline, RunState state) throws Exception {
+        Set<String> lostOccurrenceIds = new HashSet<>();
 
         while (true) {
-            attempt++;
+            List<BetterApiClient.TimeSlot> candidateTimes = awaitCandidateTimes(client, log, strategy, targetDate, deadline, state);
+
+            for (BetterApiClient.TimeSlot timeSlot : candidateTimes) {
+                if (deadline.expired()) {
+                    throw expiry(targetDate, state);
+                }
+
+                BetterApiClient.SlotsResponse slotsResponse;
+                try {
+                    slotsResponse = client.getSlots(venue, activity, targetDate.toString(),
+                        timeSlot.starts_at().format_24_hour(),
+                        timeSlot.ends_at().format_24_hour(),
+                        timeSlot.composite_key());
+                } catch (BetterApiException e) {
+                    if (e.hasStatus(404, 409, 410)) {
+                        log.appendf("\n  %s is stale (HTTP %d); trying next candidate time",
+                            timeSlot.starts_at().format_24_hour(), e.getStatusCode());
+                        continue;
+                    }
+                    if (e.hasStatus(429) || (e.getStatusCode() >= 500 && e.getStatusCode() <= 599)) {
+                        log.appendf("\n  Slots lookup for %s hit HTTP %d; backing off for a fresh availability cycle",
+                            timeSlot.starts_at().format_24_hour(), e.getStatusCode());
+                        break;
+                    }
+                    throw e;
+                }
+
+                List<BetterApiClient.CourtSlot> courts = orderedCandidateCourts(slotsResponse.data());
+                for (BetterApiClient.CourtSlot court : courts) {
+                    if (lostOccurrenceIds.contains(court.id())) {
+                        continue;
+                    }
+                    if (deadline.expired()) {
+                        throw expiry(targetDate, state);
+                    }
+                    requireLiveIdentity(court);
+
+                    log.appendf("\n=== Adding to cart: %s at %s ===",
+                        court.location().name(), court.starts_at().format_24_hour());
+                    BetterApiClient.CartResponse cartResponse;
+                    try {
+                        cartResponse = client.addToCart(court);
+                    } catch (CourtUnavailableException conflict) {
+                        log.appendf("\n  %s taken by another customer (application status %d); verifying cart before fallback",
+                            court.location().name(), conflict.getEmbeddedStatus());
+                        reconcileEmptyCartAfterConflict(client, log);
+                        lostOccurrenceIds.add(court.id());
+                        continue;
+                    }
+
+                    BookingResult result = new BookingResult(
+                        court.starts_at().format_24_hour(),
+                        court.location().name(),
+                        cartResponse);
+                    log.appendf("\n  Cart-add confirmed for %s at %s after %d ms",
+                        court.location().name(), court.starts_at().format_24_hour(), deadline.elapsedMillis());
+
+                    client.checkout("Daily Racquets", 0, court, log);
+                    return List.of(result);
+                }
+                // Every court at this time is gone; move to the next candidate time immediately.
+            }
+
+            if (deadline.expired()) {
+                throw expiry(targetDate, state);
+            }
+            sleepAtMostRemaining(deadline);
+        }
+    }
+
+    private List<BookingResult> executeDryRun(BetterApiClient client, RunLog log, BookingStrategy strategy,
+                                              LocalDate targetDate, Deadline deadline, RunState state) throws Exception {
+        while (true) {
+            List<BetterApiClient.TimeSlot> candidateTimes = awaitCandidateTimes(client, log, strategy, targetDate, deadline, state);
+
+            for (BetterApiClient.TimeSlot timeSlot : candidateTimes) {
+                if (deadline.expired()) {
+                    throw expiry(targetDate, state);
+                }
+
+                BetterApiClient.SlotsResponse slotsResponse;
+                try {
+                    slotsResponse = client.getSlots(venue, activity, targetDate.toString(),
+                        timeSlot.starts_at().format_24_hour(),
+                        timeSlot.ends_at().format_24_hour(),
+                        timeSlot.composite_key());
+                } catch (BetterApiException e) {
+                    if (e.hasStatus(404, 409, 410)) {
+                        continue;
+                    }
+                    if (e.hasStatus(429) || (e.getStatusCode() >= 500 && e.getStatusCode() <= 599)) {
+                        break;
+                    }
+                    throw e;
+                }
+
+                List<BetterApiClient.CourtSlot> courts = orderedCandidateCourts(slotsResponse.data());
+                if (!courts.isEmpty()) {
+                    BetterApiClient.CourtSlot court = courts.get(0);
+                    log.appendf("\n=== DRY RUN: would book %s at %s on %s ===",
+                        court.location().name(), court.starts_at().format_24_hour(), targetDate);
+                    log.append("\n(set booking.confirm=true to actually book)");
+                    return List.of(new BookingResult(
+                        court.starts_at().format_24_hour(),
+                        court.location().name(),
+                        null));
+                }
+            }
+
+            if (deadline.expired()) {
+                throw expiry(targetDate, state);
+            }
+            sleepAtMostRemaining(deadline);
+        }
+    }
+
+    /**
+     * Polls availability until the strategy reports at least one bookable candidate time or
+     * the shared deadline expires. Pre-open 422s, 429s, 5xx, transport failures, and
+     * successful-but-not-yet-bookable responses all wait; anything else is fatal.
+     */
+    private List<BetterApiClient.TimeSlot> awaitCandidateTimes(BetterApiClient client, RunLog log,
+                                                               BookingStrategy strategy, LocalDate targetDate,
+                                                               Deadline deadline, RunState state) throws Exception {
+        while (true) {
+            if (deadline.expired()) {
+                throw expiry(targetDate, state);
+            }
+            state.availabilityAttempts++;
+            int attempt = state.availabilityAttempts;
             try {
-                return client.getAvailability(venue, activity, targetDate);
-            } catch (Exception e) {
-                if (e.getMessage() != null && e.getMessage().contains(RETRYABLE_MESSAGE)
-                        && System.currentTimeMillis() < deadline) {
-                    log.appendf("  Attempt %d failed (date not yet available). Retrying in %ds...",
-                        attempt, RETRY_INTERVAL_MS / 1000);
-                    Thread.sleep(RETRY_INTERVAL_MS);
+                BetterApiClient.AvailabilityResponse availability = client.getAvailability(venue, activity, targetDate);
+                Map<String, BetterApiClient.TimeSlot> slotsByTime = mergeByStartTime(availability.data());
+                List<BetterApiClient.TimeSlot> candidates = strategy.selectCandidateSlots(slotsByTime);
+                if (!candidates.isEmpty()) {
+                    log.appendf("\nAvailability attempt %d found %d candidate time(s) after %d ms",
+                        attempt, candidates.size(), deadline.elapsedMillis());
+                    return candidates;
+                }
+                state.lastWaitReason = "desired slots not bookable yet";
+            } catch (BetterApiException e) {
+                if (e.hasStatus(422)) {
+                    state.lastWaitReason = "booking window not open yet (HTTP 422)";
+                } else if (e.hasStatus(429)) {
+                    state.lastWaitReason = "rate limited (HTTP 429)";
+                } else if (e.getStatusCode() >= 500 && e.getStatusCode() <= 599) {
+                    state.lastWaitReason = "server error (HTTP " + e.getStatusCode() + ")";
                 } else {
                     throw e;
                 }
-            }
-        }
-    }
-
-    private List<BetterApiClient.CourtSlot> selectCourts(BetterApiClient client, RunLog log,
-                                                          LocalDate targetDate,
-                                                          List<BetterApiClient.TimeSlot> selectedSlots) throws Exception {
-        List<BetterApiClient.CourtSlot> courtsToBook = new ArrayList<>();
-
-        for (BetterApiClient.TimeSlot timeSlot : selectedSlots) {
-            log.append("\n=== Getting courts for " + timeSlot.starts_at().format_24_hour() + " ===");
-            BetterApiClient.SlotsResponse slotsResponse = client.getSlots(
-                venue,
-                activity,
-                targetDate.toString(),
-                timeSlot.starts_at().format_24_hour(),
-                timeSlot.ends_at().format_24_hour(),
-                timeSlot.composite_key()
-            );
-
-            log.append("Available courts:");
-            for (BetterApiClient.CourtSlot court : slotsResponse.data()) {
-                String status = court.action_to_show() != null && court.action_to_show().status() != null
-                    ? court.action_to_show().status() : "FULL";
-                log.appendf("  %s | %s | Spaces: %d | %s",
-                    court.location().name(),
-                    court.price().formatted(),
-                    court.spaces(),
-                    status);
+            } catch (IOException e) {
+                state.lastWaitReason = "transport failure (" + e.getClass().getSimpleName() + ")";
             }
 
-            BetterApiClient.CourtSlot selectedCourt = pickCourt(slotsResponse.data());
-            if (selectedCourt != null) {
-                courtsToBook.add(selectedCourt);
-                log.append("  -> Selected: " + selectedCourt.location().name());
-            } else {
-                log.append("  -> No available courts for this slot");
+            if (attempt == 1 || attempt % 10 == 0) {
+                log.appendf("\n  Waiting for opening: attempt %d (%s)", attempt, state.lastWaitReason);
             }
+            sleepAtMostRemaining(deadline);
         }
-
-        return courtsToBook;
     }
 
-    private void bookCourts(BetterApiClient client, RunLog log,
-                            List<BetterApiClient.CourtSlot> courtsToBook, List<BookingResult> results) throws Exception {
-        log.append("\n=== Booking ===");
-
-        for (BetterApiClient.CourtSlot court : courtsToBook) {
-            log.append("\n=== Adding to cart: " + court.location().name()
-                + " at " + court.starts_at().format_24_hour() + " ===");
-            BetterApiClient.CartResponse cartResponse = client.addToCart(court);
-            // log.append("Cart response: " + cartResponse);
-            results.add(new BookingResult(
-                court.starts_at().format_24_hour(),
-                court.location().name(),
-                cartResponse
-            ));
+    /**
+     * After a {@link CourtUnavailableException}, another cart POST is allowed only when a
+     * fresh cart GET proves the conflicting POST had no effect. Anything other than a
+     * definitely-empty cart aborts fallback.
+     */
+    private void reconcileEmptyCartAfterConflict(BetterApiClient client, RunLog log) throws Exception {
+        BetterApiClient.CartDetails details;
+        try {
+            details = client.getCart().data();
+        } catch (Exception fetchFailure) {
+            log.append("\n  Could not verify the cart after the conflict; aborting fallback to avoid a duplicate booking");
+            throw fetchFailure;
         }
-
-        client.checkout("Daily Racquets", 0, log);
+        String reason = describeCartNotDefinitelyEmpty(details);
+        if (reason != null) {
+            throw new BetterApiException("cart-reconcile", -1, null,
+                "after court conflict, " + reason + "; aborting fallback");
+        }
+        log.append("\n  Cart verified empty; conflict had no effect. Trying next court.");
     }
 
-    private void dryRun(RunLog log, LocalDate targetDate,
-                        List<BetterApiClient.CourtSlot> courtsToBook, List<BookingResult> results) {
-        log.append("\n=== DRY RUN - Would book the following: ===");
-        for (BetterApiClient.CourtSlot court : courtsToBook) {
-            log.appendf("  %s at %s on %s",
-                court.location().name(),
-                court.starts_at().format_24_hour(),
-                targetDate);
-            results.add(new BookingResult(
-                court.starts_at().format_24_hour(),
-                court.location().name(),
-                null
-            ));
+    /** @return null when the cart is definitely empty; otherwise a safe reason it is unsafe to proceed. */
+    private String describeCartNotDefinitelyEmpty(BetterApiClient.CartDetails details) {
+        Integer count = details.item_count();
+        List<BetterApiClient.CartItem> items = details.items();
+        if (count == null || items == null) {
+            return "cart response is malformed (missing item_count or items)";
         }
-        log.append("(set booking.confirm=true to actually book)");
+        if (count != 0 && items.isEmpty()) {
+            return "cart response is inconsistent (item_count=" + count + " but items list is empty)";
+        }
+        if (count != 0 || !items.isEmpty()) {
+            return "cart already has contents (item_count=" + count + ", items=" + items.size() + ")";
+        }
+        return null;
     }
 
-    private BetterApiClient.CourtSlot pickCourt(List<BetterApiClient.CourtSlot> courts) {
-        BetterApiClient.CourtSlot fallback = null;
-
+    /**
+     * Filters to genuinely bookable courts and orders them Court 2, 3, 4, 5, 1, then
+     * anything unrecognized in Better's original response order (stable sort).
+     */
+    private List<BetterApiClient.CourtSlot> orderedCandidateCourts(List<BetterApiClient.CourtSlot> courts) {
+        List<BetterApiClient.CourtSlot> filtered = new ArrayList<>();
         for (BetterApiClient.CourtSlot court : courts) {
-            if (court.action_to_show() == null
+            if (court == null
+                    || court.action_to_show() == null
                     || !"BOOK".equals(court.action_to_show().status())
-                    || court.spaces() <= 0) {
+                    || court.spaces() <= 0
+                    || court.id() == null || court.id().isBlank()
+                    || court.location() == null) {
                 continue;
             }
+            filtered.add(court);
+        }
+        filtered.sort(Comparator.comparingInt(this::courtRank));
+        return filtered;
+    }
 
-            String name = court.location().name();
-            // Prefer courts 2-5, court 1 as last resort
-            if (name != null && !name.contains("1")) {
-                return court;
+    private int courtRank(BetterApiClient.CourtSlot court) {
+        String name = court.location().name();
+        if (name == null) {
+            return 5;
+        }
+        Matcher matcher = COURT_NUMBER.matcher(name);
+        if (!matcher.find()) {
+            return 5;
+        }
+        return switch (matcher.group(1)) {
+            case "2" -> 0;
+            case "3" -> 1;
+            case "4" -> 2;
+            case "5" -> 3;
+            case "1" -> 4;
+            default -> 5;
+        };
+    }
+
+    /** A live cart-add needs every identity field used by post-add cart verification. */
+    private void requireLiveIdentity(BetterApiClient.CourtSlot court) throws BetterApiException {
+        boolean complete = court.location() != null && notBlank(court.location().id())
+                && court.date() != null && notBlank(court.date().raw())
+                && court.starts_at() != null && notBlank(court.starts_at().format_24_hour())
+                && court.ends_at() != null && notBlank(court.ends_at().format_24_hour());
+        if (!complete) {
+            throw new BetterApiException("cart-add", -1, null,
+                "selected court is missing identity fields needed for post-add verification; aborting before cart-add");
+        }
+    }
+
+    private static boolean notBlank(String value) {
+        return value != null && !value.isBlank();
+    }
+
+    /**
+     * Duplicate availability entries for one start time merge so that a bookable duplicate
+     * wins over an earlier non-bookable one; otherwise the first entry is retained.
+     */
+    private Map<String, BetterApiClient.TimeSlot> mergeByStartTime(List<BetterApiClient.TimeSlot> data) {
+        Map<String, BetterApiClient.TimeSlot> byTime = new LinkedHashMap<>();
+        for (BetterApiClient.TimeSlot slot : data) {
+            if (slot == null || slot.starts_at() == null || slot.starts_at().format_24_hour() == null) {
+                continue;
             }
-            if (fallback == null) {
-                fallback = court;
-            }
+            byTime.merge(slot.starts_at().format_24_hour(), slot, (existing, candidate) ->
+                !BookingStrategy.isBookableSlot(existing) && BookingStrategy.isBookableSlot(candidate)
+                    ? candidate : existing);
+        }
+        return byTime;
+    }
+
+    private BookingUnavailableException expiry(LocalDate targetDate, RunState state) {
+        return new BookingUnavailableException(String.format(
+            "No booking made for %s: opening retry window expired after %d availability attempt(s); last status: %s",
+            targetDate, state.availabilityAttempts, state.lastWaitReason));
+    }
+
+    /** Sleeps min(pollInterval, remaining); never past the deadline, never after expiry. */
+    private void sleepAtMostRemaining(Deadline deadline) throws InterruptedException {
+        long remainingNanos = deadline.remainingNanos();
+        if (remainingNanos <= 0) {
+            return;
+        }
+        Duration sleepFor = remainingNanos < pollInterval.toNanos()
+            ? Duration.ofNanos(remainingNanos)
+            : pollInterval;
+        try {
+            sleeper.sleep(sleepFor);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+    }
+
+    /**
+     * Monotonic deadline using signed elapsed subtraction, which is the wraparound-safe
+     * {@code System.nanoTime()} comparison pattern for timeouts below 2^63 nanoseconds.
+     * No absolute deadline is computed.
+     */
+    private final class Deadline {
+        private final long startedNanos;
+        private final long timeoutNanos;
+
+        Deadline(long startedNanos, long timeoutNanos) {
+            this.startedNanos = startedNanos;
+            this.timeoutNanos = timeoutNanos;
         }
 
-        return fallback;
+        boolean expired() {
+            return nanoTime.getAsLong() - startedNanos >= timeoutNanos;
+        }
+
+        long remainingNanos() {
+            return timeoutNanos - (nanoTime.getAsLong() - startedNanos);
+        }
+
+        long elapsedMillis() {
+            return (nanoTime.getAsLong() - startedNanos) / 1_000_000;
+        }
+    }
+
+    private static final class RunState {
+        int availabilityAttempts = 0;
+        String lastWaitReason = "no availability attempt made";
     }
 }

@@ -24,25 +24,19 @@ export REGISTRY="my-registry.local:5000"
 ./scripts/build-local.sh v1.0.0
 ```
 
-### 2. Update Secrets
+### 2. Create the Credentials Secret (out of band)
 
-Edit `k8s/deployment.yaml` and update the Secret values:
-
-```yaml
-stringData:
-  login.user.name: "your-username@email.com"
-  login.user.password: "your-password"
-  notifications.webhook.url: "https://hooks.slack.com/..." # optional
-```
-
-Or use kubectl directly:
+The tracked manifests intentionally contain no Secret resource. Create the
+`court-booker-credentials` secret directly in the cluster **before** applying the
+Deployment, substituting your real values for the placeholders. Never write real
+credentials into any file in this repository.
 
 ```bash
 kubectl create namespace court-booker
 kubectl create secret generic court-booker-credentials \
-  --from-literal=login.user.name="your-email@example.com" \
-  --from-literal=login.user.password="your-password" \
-  --from-literal=notifications.webhook.url="" \
+  --from-literal=login.user.name="REPLACE_WITH_EMAIL" \
+  --from-literal=login.user.password="REPLACE_WITH_PASSWORD" \
+  --from-literal=notifications.webhook.url="REPLACE_WITH_WEBHOOK_OR_EMPTY" \
   -n court-booker
 ```
 
@@ -85,7 +79,7 @@ curl http://localhost:8080/actuator/health
 The deployment includes:
 
 - **Namespace**: Isolated `court-booker` namespace
-- **Secret**: Stores credentials (login, webhook URL)
+- **Secret**: `court-booker-credentials`, created out of band (see step 2) — not tracked in this repository
 - **ConfigMap**: Application configuration
 - **PersistentVolumeClaim**: Stores schedules.json (100Mi, local-path storage)
 - **Deployment**: Single pod with:
@@ -168,14 +162,12 @@ kubectl create secret docker-registry regcred \
 
 ## Scaling
 
-To run multiple replicas (for high availability):
-
-```yaml
-spec:
-  replicas: 2  # or more
-```
-
-Note: Requires PersistentVolume supporting ReadWriteMany if sharing schedules.json.
+**Do not scale this application beyond one replica.** The Better account login,
+session token, and shopping cart are shared external resources: two pods would race
+each other for the same cart and could produce duplicate or conflicting bookings.
+The Deployment uses `strategy: Recreate` for the same reason — a rolling update
+would briefly run two pods at once. Keep `replicas: 1`, and do not deploy during
+the booking window.
 
 ## Monitoring
 

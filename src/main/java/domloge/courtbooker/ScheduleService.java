@@ -7,18 +7,24 @@ import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.Trigger;
+import org.springframework.scheduling.TriggerContext;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.scheduling.support.CronTrigger;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Service
 public class ScheduleService {
@@ -38,19 +44,27 @@ public class ScheduleService {
 
     public record RunHistoryEntry(LocalDateTime timestamp, RunLog.Status status, List<String> lines) {}
 
+    @Autowired
     public ScheduleService(BookingController bookingController,
                            @Value("${schedules.file.path:schedules.json}") String filePath) {
+        this(bookingController, createDefaultScheduler(), filePath);
+    }
+
+    ScheduleService(BookingController bookingController, TaskScheduler taskScheduler, String filePath) {
         this.bookingController = bookingController;
         this.filePath = filePath;
         this.historyFilePath = filePath.replace(".json", "-history.json");
         this.objectMapper = new ObjectMapper();
         this.objectMapper.registerModule(new JavaTimeModule());
+        this.taskScheduler = taskScheduler;
+    }
 
+    private static TaskScheduler createDefaultScheduler() {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
         scheduler.setPoolSize(4);
         scheduler.setThreadNamePrefix("schedule-");
         scheduler.initialize();
-        this.taskScheduler = scheduler;
+        return scheduler;
     }
 
     @PostConstruct
@@ -120,9 +134,11 @@ public class ScheduleService {
     private void registerTask(Schedule schedule) {
         unregisterTask(schedule.getId());
         try {
-            CronTrigger trigger = new CronTrigger(schedule.getCronExpression(), TimeZone.getTimeZone("Europe/London"));
+            CronTrigger cronTrigger = new CronTrigger(schedule.getCronExpression(),
+                    TimeZone.getTimeZone(BookingStrategy.BOOKING_ZONE));
+            ObservedCronTrigger trigger = new ObservedCronTrigger(cronTrigger);
             ScheduledFuture<?> future = taskScheduler.schedule(
-                    () -> runSchedule(schedule.getId(), schedule.getStrategyName()),
+                    () -> runSchedule(schedule.getId(), schedule.getStrategyName(), trigger.expectedExecution()),
                     trigger
             );
             scheduledFutures.put(schedule.getId(), future);
@@ -132,6 +148,37 @@ public class ScheduleService {
         }
     }
 
+    /**
+     * Wraps a {@link CronTrigger} and records each computed execution instant so the task
+     * callback can measure scheduler delay. The callback reads the expected instant at
+     * entry, before the scheduler computes the following execution.
+     */
+    static class ObservedCronTrigger implements Trigger {
+
+        private final CronTrigger delegate;
+        private final AtomicReference<Instant> expectedExecution = new AtomicReference<>();
+
+        ObservedCronTrigger(CronTrigger delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Instant nextExecution(TriggerContext context) {
+            Instant next = delegate.nextExecution(context);
+            expectedExecution.set(next);
+            return next;
+        }
+
+        Instant expectedExecution() {
+            return expectedExecution.get();
+        }
+    }
+
+    /** Non-negative callback delay; scheduler callbacks cannot meaningfully fire early. */
+    static long callbackDelayMillis(Instant expected, Instant actual) {
+        return Math.max(0, Duration.between(expected, actual).toMillis());
+    }
+
     private void unregisterTask(String id) {
         ScheduledFuture<?> future = scheduledFutures.remove(id);
         if (future != null) {
@@ -139,8 +186,16 @@ public class ScheduleService {
         }
     }
 
-    private void runSchedule(String scheduleId, String strategyName) {
-        logger.info("Schedule {} firing for strategy '{}'", scheduleId, strategyName);
+    private void runSchedule(String scheduleId, String strategyName, Instant expectedExecution) {
+        Instant actual = Instant.now();
+        if (expectedExecution != null) {
+            logger.info("Schedule {} [{}] firing: expectedUtc={} actualUtc={} schedulerDelayMs={}",
+                    scheduleId, strategyName, expectedExecution, actual,
+                    callbackDelayMillis(expectedExecution, actual));
+        } else {
+            logger.info("Schedule {} [{}] firing: actualUtc={} schedulerDelayMs=unknown",
+                    scheduleId, strategyName, actual);
+        }
         try {
             RunLog log = bookingController.executeRunSync(strategyName);
             addHistoryEntry(scheduleId, log);

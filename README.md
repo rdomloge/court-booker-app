@@ -45,3 +45,63 @@ mvn clean package
 ```bash
 mvn test
 ```
+
+## Production Runbook
+
+### Booking window and schedule
+
+- Better releases Tuesday badminton slots around **22:00 Europe/London**. The checked-in
+  Tuesday schedule fires at **21:59:00** deliberately: the extra minute covers login, the
+  empty-cart preflight check, HTTP connection warming, and transient API latency before
+  the release boundary.
+- Pre-opening availability requests return HTTP 422. The flow treats these as expected
+  waiting and polls through the boundary; they are not failures.
+- **The production schedule is loaded from `/app/data/schedules.json` on the PVC**, not
+  from this repository's root `schedules.json`. Changing the root file does not change
+  production — edit or recreate the persisted schedule through the application UI or API.
+
+### Configuration
+
+| Property | Default | Meaning |
+|---|---|---|
+| `booking.confirm` | `false` | `false` = dry-run (no cart or checkout calls); `true` = live booking. The live value must be an explicit deployment decision set in external configuration, never in source control. |
+| `booking.opening.poll-interval` | `500ms` | Sleep between availability polls during the opening window. |
+| `booking.opening.retry-window` | `2m` | Overall opening timeout, measured monotonically from just before the first availability request. |
+
+### Operational rules
+
+- **One pod, one run.** Only one pod and one active booking run are allowed per account.
+  The Deployment uses `strategy: Recreate` and an in-process permit enforces one run at a
+  time. Never scale beyond one replica.
+- **Do not deploy during the booking window.** A rollout restarts the only pod.
+- **Node clock synchronization is mandatory.** A container shares its Kubernetes node's
+  kernel clock; setting a container timezone does not correct clock drift. Verify on the
+  node:
+
+  ```bash
+  timedatectl status
+  timedatectl timesync-status
+  chronyc tracking
+  ```
+
+### Reading the logs
+
+Each HTTP attempt logs one structured line:
+
+```text
+http op=availability attempt=1 status=422 elapsedMs=87 serverOffsetMs=-140
+```
+
+- `op`/`attempt`/`status`/`elapsedMs` — request duration and outcome per attempt.
+- `serverOffsetMs` — estimated Better server clock offset from the HTTP `Date` header
+  (one-second precision; diagnostic only, useful for distinguishing local clock skew
+  from scheduler delay or API latency).
+- Schedule firings log `expectedUtc`, `actualUtc`, and `schedulerDelayMs` to expose
+  scheduler delay.
+- The run log shows `Waiting for opening: attempt N` lines for polling progress
+  (first attempt, then every tenth), `taken by another customer` for cart conflicts,
+  and `Cart-add confirmed for <court> at <time> after <n> ms` for the first successful
+  cart-add.
+
+No credentials, tokens, response bodies, or cart item hashes appear in logs, run
+output, or webhook messages.

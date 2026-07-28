@@ -3,17 +3,9 @@ kind: Namespace
 metadata:
   name: court-booker
 ---
-apiVersion: v1
-kind: Secret
-metadata:
-  name: court-booker-credentials
-  namespace: court-booker
-type: Opaque
-stringData:
-  login.user.name: "CHANGEME"
-  login.user.password: "CHANGEME"
-  notifications.webhook.url: "SET ME"
----
+# Credentials are provisioned out of band as a Secret named "court-booker-credentials"
+# with keys: login.user.name, login.user.password, notifications.webhook.url.
+# See k8s/README.md. Never commit concrete secret values to this file.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -25,6 +17,8 @@ data:
     booking.confirm=false
     booking.venue=basingstoke-sports-centre
     booking.activity=badminton-40min
+    booking.opening.poll-interval=500ms
+    booking.opening.retry-window=2m
     schedules.file.path=/app/data/schedules.json
     management.endpoints.web.exposure.include=health
     management.endpoint.health.show-details=always
@@ -52,11 +46,11 @@ metadata:
     version: v1
 spec:
   replicas: 1
+  # Recreate prevents two pods racing the same account and cart during a rollout
+  # (RollingUpdate with maxSurge briefly runs old and new pods together). The brief
+  # downtime is acceptable; never deploy during the booking window.
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: Recreate
   selector:
     matchLabels:
       app: court-booker
@@ -113,7 +107,7 @@ spec:
               cpu: "50m"
             limits:
               memory: "512Mi"
-              cpu: "500m"
+              cpu: "3500m"
           livenessProbe:
             httpGet:
               path: /actuator/health
