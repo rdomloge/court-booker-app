@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sports Court Job Manager</title>
+    <style>
+        :root {
+            /* Modern Minimal Palette (Linear/Vercel) */
+            --bg: oklch(99% 0.002 240);
+            --surface: oklch(100% 0 0);
+            --fg: oklch(18% 0.012 250);
+            --muted: oklch(54% 0.012 250);
+            --border: oklch(92% 0.005 250);
+            --accent: oklch(58% 0.18 255);
+            
+            --font-display: -apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif;
+            --font-body: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+            --font-mono: ui-monospace, 'JetBrains Mono', 'Menlo', monospace;
+
+            --radius: 8px;
+            --shadow-raised: 0px 2px 8px rgba(0, 0, 0, 0.04), 0px 1px 2px rgba(0, 0, 0, 0.06);
+            --shadow-glow: 0 0 20px oklch(58% 0.18 255 / 0.15);
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            background-color: var(--bg);
+            color: var(--fg);
+            font-family: var(--font-body);
+            font-size: 14px;
+            line-height: 1.5;
+            -webkit-font-smoothing: antialiased;
+            height: 100vh;
+            overflow: hidden;
+            display: flex;
+        }
+
+        /* Sidebar */
+        aside {
+            width: 240px;
+            background: var(--surface);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            padding: 24px 16px;
+            flex-shrink: 0;
+        }
+
+        .brand {
+            font-family: var(--font-display);
+            font-weight: 600;
+            font-size: 16px;
+            letter-spacing: -0.02em;
+            margin-bottom: 32px;
+            padding: 0 12px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .brand-dot {
+            width: 8px;
+            height: 8px;
+            background: var(--accent);
+            border-radius: 50%;
+            box-shadow: 0 0 8px var(--accent);
+        }
+
+        nav button {
+            width: 100%;
+            text-align: left;
+            background: none;
+            border: none;
+            padding: 10px 12px;
+            margin-bottom: 4px;
+            border-radius: var(--radius);
+            color: var(--muted);
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            font-family: var(--font-body);
+        }
+
+        nav button:hover {
+            background: var(--bg);
+            color: var(--fg);
+        }
+
+        nav button.active {
+            background: var(--bg);
+            color: var(--fg);
+            box-shadow: inset 2px 0 0 var(--accent);
+        }
+
+        /* Main Content */
+        main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            position: relative;
+        }
+
+        header {
+            height: 64px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 32px;
+            background: var(--surface);
+        }
+
+        h1 {
+            font-size: 18px;
+            font-weight: 600;
+            margin: 0;
+            letter-spacing: -0.01em;
+        }
+
+        .status-pill {
+            font-size: 12px;
+            padding: 4px 12px;
+            border-radius: 99px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            color: var(--muted);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .status-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: #17A34A; /* Success Green */
+        }
+
+        .content-area {
+            flex: 1;
+            overflow-y: auto;
+            padding: 32px;
+            position: relative;
+        }
+
+        /* View Transition Logic */
+        .view {
+            display: none;
+            animation: fadeIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        
+        .view.active {
+            display: block;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(4px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        /* Console View */
+        .console-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 24px;
+            height: 100%;
+        }
+
+        .panel {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .panel-header {
+            padding: 16px;
+            border-bottom: 1px solid var(--border);
+            font-weight: 600;
+            font-size: 13px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .panel-body {
+            padding: 16px;
+            flex: 1;
+            overflow: hidden;
+            position: relative;
+        }
+
+        /* Job Selector */
+        .job-list {
+            list-style: none;
+            margin: 0;
+            padding: 0;
+        }
+
+        .job-item {
+            padding: 12px;
+            border-bottom: 1px solid var(--border);
+            cursor: pointer;
+            transition: background 0.1s;
+        }
+
+        .job-item:hover { background: var(--bg); }
+        .job-item.selected { background: var(--bg); border-left: 3px solid var(--accent); }
+        
+        .job-name { font-weight: 500; font-size: 14px; }
+        .job-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+        /* Log Output */
+        .log-output {
+            font-family: var(--font-mono);
+            font-size: 12px;
+            color: var(--muted);
+            height: 100%;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            padding-right: 8px;
+        }
+
+        .log-line { margin-bottom: 2px; }
+        .log-line.running { color: var(--accent); }
+        .log-line.success { color: #17A34A; }
+        .log-line.error { color: #DC2626; }
+        .log-line.info { color: var(--fg); }
+        
+        .cursor-blink::after {
+            content: '▋';
+            animation: blink 1s step-end infinite;
+            color: var(--accent);
+        }
+
+        @keyframes blink { 50% { opacity: 0; } }
+
+        /* Scheduler View */
+        .scheduler-layout {
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 24px;
+            height: 100%;
+        }
+
+        .job-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+
+        .job-table th {
+            text-align: left;
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--border);
+            color: var(--muted);
+            font-weight: 500;
+        }
+
+        .job-table td {
+            padding: 16px;
+            border-bottom: 1px solid var(--border);
+            vertical-align: middle;
+        }
+
+        .status-badge {
+            display: inline-flex;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.02em;
+        }
+
+        .status-badge.pending { background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
+        .status-badge.running { background: oklch(58% 0.18 255 / 0.1); color: var(--accent); border: 1px solid var(--accent); }
+        .status-badge.completed { background: oklch(58% 0.16 145 / 0.1); color: #17A34A; border: 1px solid #17A34A; }
+
+        /* Controls */
+        .btn {
+            padding: 8px 16px;
+            border-radius: var(--radius);
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            border: 1px solid var(--border);
+            background: var(--surface);
+            color: var(--fg);
+            transition: all 0.2s;
+        }
+
+        .btn:hover { background: var(--bg); border-color: var(--muted); }
+
+        .btn-primary {
+            background: var(--fg);
+            color: var(--surface);
+            border-color: var(--fg);
+        }
+
+        .btn-primary:hover {
+            background: var(--accent);
+            border-color: var(--accent);
+            box-shadow: var(--shadow-glow);
+        }
+
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        /* Form Elements */
+        .form-group { margin-bottom: 16px; }
+        .form-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+        .form-input, .form-select {
+            width: 100%;
+            padding: 8px 12px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-family: var(--font-body);
+            font-size: 13px;
+            background: var(--bg);
+        }
+        .form-input:focus, .form-select:focus {
+            outline: none;
+            border-color: var(--accent);
+            box-shadow: 0 0 0 2px oklch(58% 0.18 255 / 0.1);
+        }
+
+        /* Scrollbar */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+
+    </style>
+</head>
+<body>
+
+    <aside>
+        <div class="brand">
+            <div class="brand-dot"></div>
+            CourtManager
+        </div>
+        <nav>
+            <button class="active" onclick="switchView('console')">Console</button>
+            <button onclick="switchView('scheduler')">Scheduler</button>
+        </nav>
+    </aside>
+
+    <main>
+        <header>
+            <h1 id="view-title">Job Console</h1>
+            <div class="status-pill">
+                <div class="status-dot"></div>
+                System Online
+            </div>
+        </header>
+
+        <div class="content-area">
+            
+            <!-- VIEW 1: CONSOLE -->
+            <div id="view-console" class="view active">
+                <div class="console-grid">
+                    <!-- Left: Job Selector -->
+                    <div class="panel">
+                        <div class="panel-header">
+                            Available Jobs
+                            <button class="btn" style="padding: 4px 8px; font-size: 11px;">Refresh</button>
+                        </div>
+                        <div class="panel-body" style="padding: 0;">
+                            <ul class="job-list">
+                                <li class="job-item selected" onclick="selectJob(this)">
+                                    <div class="job-name">court_sync_v2</div>
+                                    <div class="job-meta">Last run: 2 mins ago</div>
+                                </li>
+                                <li class="job-item" onclick="selectJob(this)">
+                                    <div class="job-name">payment_reconciliation</div>
+                                    <div class="job-meta">Last run: 1 hour ago</div>
+                                </li>
+                                <li class="job-item" onclick="selectJob(this)">
+                                    <div class="job-name">notification_digest</div>
+                                    <div class="job-meta">Last run: 4 hours ago</div>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
+
+                    <!-- Right: Log Output -->
+                    <div class="panel">
+                        <div class="panel-header">
+                            <span id="log-title">Live Output: court_sync_v2</span>
+                            <button id="run-btn" class="btn btn-primary" onclick="runJob()">Run Now</button>
+                        </div>
+                        <div class="panel-body">
+                            <div class="log-output" id="log-output">
+                                <div class="log-line info">[10:00:01] System ready. Waiting for command...</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- VIEW 2: SCHEDULER -->
+            <div id="view-scheduler" class="view">
+                <div class="scheduler-layout">
+                    <!-- Left: List -->
+                    <div class="panel">
+                        <div class="panel-header">
+                            Scheduled Jobs
+                            <button class="btn btn-primary" style="padding: 4px 12px; font-size: 11px;">+ New Schedule</button>
+                        </div>
+                        <div class="panel-body" style="padding: 0; overflow-y: auto;">
+                            <table class="job-table">
+                                <thead>
+                                    <tr>
+                                        <th>Job Name</th>
+                                        <th>Frequency</th>
+                                        <th>Next Run</th>
+                                        <th>Status</th>
+                                        <th>Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr>
+                                        <td><strong>court_sync_v2</strong></td>
+                                        <td>Every 15m</td>
+                                        <td>10:45 AM</td>
+                                        <td><span class="status-badge pending">Pending</span></td>
+                                        <td><button class="btn" style="padding: 4px 8px;">Edit</button></td>
+                                    </tr>
+                                    <tr>
+                                        <td><strong>payment_reconciliation</strong></td>
+                                        <td>Daily (02:00)</td>
+                                        <td>Tomorrow</td>
+                                        <td><span class="status-badge completed">Completed</span></td>
+                                        <td><button class="btn" style="padding: 4px 8px;">Edit</button></td>
+                                    </tr>
+                                    <tr>
+                                        <td><strong>notification_digest</strong></td>
+                                        <td>Weekly (Mon)</td>
+                                        <td>Oct 23</td>
+                                        <td><span class="status-badge pending">Pending</span></td>
+                                        <td><button class="btn" style="padding: 4px 8px;">Edit</button></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- Right: Creation -->
+                    <div class="panel">
+                        <div class="panel-header">Create Schedule</div>
+                        <div class="panel-body">
+                            <div class="form-group">
+                                <label class="form-label">Job Name</label>
+                                <select class="form-select">
+                                    <option>court_sync_v2</option>
+                                    <option>payment_reconciliation</option>
+                                    <option>notification_digest</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">Frequency</label>
+                                <select class="form-select">
+                                    <option>Every 15 minutes</option>
+                                    <option>Hourly</option>
+                                    <option>Daily</option>
+                                    <option>Weekly</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">Start Time</label>
+                                <input type="time" class="form-input" value="02:00">
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">Notification Email</label>
+                                <input type="email" class="form-input" placeholder="admin@sportsfacility.com">
+                            </div>
+                            <div style="display: flex; gap: 8px; margin-top: 24px;">
+                                <button class="btn btn-primary" style="flex: 1;">Save Schedule</button>
+                                <button class="btn" style="flex: 1;">Cancel</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+        </div>
+    </main>
+
+    <script>
+        // View Switching
+        function switchView(viewName) {
+            // Update Nav
+            document.querySelectorAll('nav button').forEach(btn => btn.classList.remove('active'));
+            event.target.classList.add('active');
+
+            // Update Title
+            const titles = { 'console': 'Job Console', 'scheduler': 'Scheduled Jobs' };
+            document.getElementById('view-title').innerText = titles[viewName];
+
+            // Update View
+            document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+            document.getElementById('view-' + viewName).classList.add('active');
+        }
+
+        // Console Logic
+        let isRunning = false;
+
+        function selectJob(el) {
+            document.querySelectorAll('.job-item').forEach(i => i.classList.remove('selected'));
+            el.classList.add('selected');
+            document.getElementById('log-title').innerText = 'Live Output: ' + el.querySelector('.job-name').innerText;
+            document.getElementById('log-output').innerHTML = '<div class="log-line info">[System] Output cleared for new job.</div>';
+        }
+
+        function runJob() {
+            if (isRunning) return;
+            isRunning = true;
+            
+            const btn = document.getElementById('run-btn');
+            const log = document.getElementById('log-output');
+            const selectedJob = document.querySelector('.job-item.selected .job-name').innerText;
+            
+            btn.disabled = true;
+            btn.innerText = 'Running...';
+            btn.style.opacity = '0.7';
+            
+            const startTime = new Date().toLocaleTimeString();
+            addLog(log, `info`, `[${startTime}] Starting job: ${selectedJob}`);
+            
+            // Simulate process
+            let steps = [
+                { msg: 'Connecting to database...', delay: 800 },
+                { msg: 'Fetching court configurations...', delay: 1500 },
+                { msg: 'Syncing schedule data...', delay: 2500 },
+                { msg: 'Validating bookings...', delay: 3200 },
+                { msg: 'Updating facility status...', delay: 4000 },
+                { msg: 'Job completed successfully.', delay: 4800 }
+            ];
+
+            steps.forEach(step => {
+                setTimeout(() => {
+                    addLog(log, 'running', step.msg);
+                    log.scrollTop = log.scrollHeight;
+                }, step.delay);
+            });
+
+            setTimeout(() => {
+                addLog(log, 'success', `✓ Job finished in 4.8s`);
+                isRunning = false;
+                btn.disabled = false;
+                btn.innerText = 'Run Now';
+                btn.style.opacity = '1';
+                log.scrollTop = log.scrollHeight;
+            }, 5500);
+        }
+
+        function addLog(container, type, text) {
+            const div = document.createElement('div');
+            div.className = `log-line ${type}`;
+            div.innerText = text;
+            container.appendChild(div);
+        }
+    </script>
+</body>
+</html>

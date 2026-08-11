@@ -1,0 +1,360 @@
+{
+    "data": [
+        {
+            "id": "AQGdhcNAN_70tzhG4uZ8v1cEiJjllogh4A",
+            "name": "Badminton 40min",
+            "allows_anonymous_bookings": false,
+            "pre_booking_notice": "All additional players other than the activity booker must have paid the appropriate participant admission fee. Monthly members and single payment members receive free admission, but must still register either online or via reception",
+            "root_activity_category": {
+                "v2": true,
+                "id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "v2Id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "name": "Badminton",
+                "slug": "badminton",
+                "v2_slug": "badminton",
+                "v1_slug": null,
+                "path": "badminton",
+                "v1_type": null,
+                "v2_type": null,
+                "allocation_strategy": "customer",
+                "image": "",
+                "parent_slug": null,
+                "has_children": false,
+                "is_root": true
+            },
+            "category_slug": "badminton-40min",
+            "duration": "40min",
+            "instructors": [
+            ],
+            "date": {
+                "raw": "2026-05-30",
+                "raw_pretty": "30/05/2026",
+                "day_pretty": "Sat",
+                "date_pretty": "30 May",
+                "full_date_pretty": "Sat 30 May 2026",
+                "full_date": "30 May 2026",
+                "difference": "20 hours from now",
+                "tz": "Europe/London"
+            },
+            "location": {
+                "id": "5229",
+                "name": "Sports Hall Court 1, Basingstoke Sports Centre",
+                "type": "resource",
+                "slug": "sports-hall-court-1-basingstoke-sports-centre",
+                "venue_id": 90274,
+                "venue_slug": "basingstoke-sports-centre"
+            },
+            "slot_display_location": "Sports Hall Court 1, Basingstoke Sports Centre",
+            "price": {
+                "benefit_applied": false,
+                "package_applied": false,
+                "formatted": "£12.00",
+                "raw": 1200
+            },
+            "starts_at": {
+                "format_12_hour": "9:00am",
+                "format_24_hour": "09:00"
+            },
+            "ends_at": {
+                "format_12_hour": "9:40am",
+                "format_24_hour": "09:40"
+            },
+            "last_bookable_at": {
+                "format_12_hour": "9:10am",
+                "format_24_hour": "09:10"
+            },
+            "venue_name": "Basingstoke Sports Centre",
+            "pricing_option_id": 993,
+            "cart_type": "purchasableOccurrence",
+            "composite_key": "44d34d97",
+            "booking": null,
+            "bookings_count": 0,
+            "spaces": 1,
+            "capacity": 1,
+            "action_to_show": {
+                "status": "BOOK",
+                "reason": null
+            },
+            "waitlist_id": null,
+            "restrictions": {
+                "pre_waiver": null,
+                "pre_induction": null,
+                "criteria": null
+            },
+            "has_pre_purchase_restrictions": false,
+            "requires_induction": false,
+            "restriction_ids": [
+            ],
+            "benefit_available": "Daily Racquets",
+            "tags": [
+            ]
+        },
+        {
+            "id": "AQGdhcKO3fkphPu4HPvoaAcEiJjllogh4A",
+            "name": "Badminton 40min",
+            "allows_anonymous_bookings": false,
+            "pre_booking_notice": "All additional players other than the activity booker must have paid the appropriate participant admission fee. Monthly members and single payment members receive free admission, but must still register either online or via reception",
+            "root_activity_category": {
+                "v2": true,
+                "id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "v2Id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "name": "Badminton",
+                "slug": "badminton",
+                "v2_slug": "badminton",
+                "v1_slug": null,
+                "path": "badminton",
+                "v1_type": null,
+                "v2_type": null,
+                "allocation_strategy": "customer",
+                "image": "",
+                "parent_slug": null,
+                "has_children": false,
+                "is_root": true
+            },
+            "category_slug": "badminton-40min",
+            "duration": "40min",
+            "instructors": [
+            ],
+            "date": {
+                "raw": "2026-05-30",
+                "raw_pretty": "30/05/2026",
+                "day_pretty": "Sat",
+                "date_pretty": "30 May",
+                "full_date_pretty": "Sat 30 May 2026",
+                "full_date": "30 May 2026",
+                "difference": "20 hours from now",
+                "tz": "Europe/London"
+            },
+            "location": {
+                "id": "5230",
+                "name": "Sports Hall Court 2, Basingstoke Sports Centre",
+                "type": "resource",
+                "slug": "sports-hall-court-2-basingstoke-sports-centre",
+                "venue_id": 90274,
+                "venue_slug": "basingstoke-sports-centre"
+            },
+            "slot_display_location": "Sports Hall Court 2, Basingstoke Sports Centre",
+            "price": {
+                "benefit_applied": false,
+                "package_applied": false,
+                "formatted": "£12.00",
+                "raw": 1200
+            },
+            "starts_at": {
+                "format_12_hour": "9:00am",
+                "format_24_hour": "09:00"
+            },
+            "ends_at": {
+                "format_12_hour": "9:40am",
+                "format_24_hour": "09:40"
+            },
+            "last_bookable_at": {
+                "format_12_hour": "9:10am",
+                "format_24_hour": "09:10"
+            },
+            "venue_name": "Basingstoke Sports Centre",
+            "pricing_option_id": 993,
+            "cart_type": "purchasableOccurrence",
+            "composite_key": "44d34d97",
+            "booking": null,
+            "bookings_count": 0,
+            "spaces": 1,
+            "capacity": 1,
+            "action_to_show": {
+                "status": "BOOK",
+                "reason": null
+            },
+            "waitlist_id": null,
+            "restrictions": {
+                "pre_waiver": null,
+                "pre_induction": null,
+                "criteria": null
+            },
+            "has_pre_purchase_restrictions": false,
+            "requires_induction": false,
+            "restriction_ids": [
+            ],
+            "benefit_available": "Daily Racquets",
+            "tags": [
+            ]
+        },
+        {
+            "id": "AQGdhcL3B_tsqQBqzGFCEtQEiJjllogh4A",
+            "name": "Badminton 40min",
+            "allows_anonymous_bookings": false,
+            "pre_booking_notice": "All additional players other than the activity booker must have paid the appropriate participant admission fee. Monthly members and single payment members receive free admission, but must still register either online or via reception",
+            "root_activity_category": {
+                "v2": true,
+                "id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "v2Id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "name": "Badminton",
+                "slug": "badminton",
+                "v2_slug": "badminton",
+                "v1_slug": null,
+                "path": "badminton",
+                "v1_type": null,
+                "v2_type": null,
+                "allocation_strategy": "customer",
+                "image": "",
+                "parent_slug": null,
+                "has_children": false,
+                "is_root": true
+            },
+            "category_slug": "badminton-40min",
+            "duration": "40min",
+            "instructors": [
+            ],
+            "date": {
+                "raw": "2026-05-30",
+                "raw_pretty": "30/05/2026",
+                "day_pretty": "Sat",
+                "date_pretty": "30 May",
+                "full_date_pretty": "Sat 30 May 2026",
+                "full_date": "30 May 2026",
+                "difference": "20 hours from now",
+                "tz": "Europe/London"
+            },
+            "location": {
+                "id": "5231",
+                "name": "Sports Hall Court 3, Basingstoke Sports Centre",
+                "type": "resource",
+                "slug": "sports-hall-court-3-basingstoke-sports-centre",
+                "venue_id": 90274,
+                "venue_slug": "basingstoke-sports-centre"
+            },
+            "slot_display_location": "Sports Hall Court 3, Basingstoke Sports Centre",
+            "price": {
+                "benefit_applied": false,
+                "package_applied": false,
+                "formatted": "£12.00",
+                "raw": 1200
+            },
+            "starts_at": {
+                "format_12_hour": "9:00am",
+                "format_24_hour": "09:00"
+            },
+            "ends_at": {
+                "format_12_hour": "9:40am",
+                "format_24_hour": "09:40"
+            },
+            "last_bookable_at": {
+                "format_12_hour": "9:10am",
+                "format_24_hour": "09:10"
+            },
+            "venue_name": "Basingstoke Sports Centre",
+            "pricing_option_id": 993,
+            "cart_type": "purchasableOccurrence",
+            "composite_key": "44d34d97",
+            "booking": null,
+            "bookings_count": 0,
+            "spaces": 1,
+            "capacity": 1,
+            "action_to_show": {
+                "status": "BOOK",
+                "reason": null
+            },
+            "waitlist_id": null,
+            "restrictions": {
+                "pre_waiver": null,
+                "pre_induction": null,
+                "criteria": null
+            },
+            "has_pre_purchase_restrictions": false,
+            "requires_induction": false,
+            "restriction_ids": [
+            ],
+            "benefit_available": "Daily Racquets",
+            "tags": [
+            ]
+        },
+        {
+            "id": "AQGdhcIwX_r-n9zSkWzFFnIEiJjllogh4A",
+            "name": "Badminton 40min",
+            "allows_anonymous_bookings": false,
+            "pre_booking_notice": "All additional players other than the activity booker must have paid the appropriate participant admission fee. Monthly members and single payment members receive free admission, but must still register either online or via reception",
+            "root_activity_category": {
+                "v2": true,
+                "id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "v2Id": "01973a77-cc91-71b2-9a81-2dd265c72a35",
+                "name": "Badminton",
+                "slug": "badminton",
+                "v2_slug": "badminton",
+                "v1_slug": null,
+                "path": "badminton",
+                "v1_type": null,
+                "v2_type": null,
+                "allocation_strategy": "customer",
+                "image": "",
+                "parent_slug": null,
+                "has_children": false,
+                "is_root": true
+            },
+            "category_slug": "badminton-40min",
+            "duration": "40min",
+            "instructors": [
+            ],
+            "date": {
+                "raw": "2026-05-30",
+                "raw_pretty": "30/05/2026",
+                "day_pretty": "Sat",
+                "date_pretty": "30 May",
+                "full_date_pretty": "Sat 30 May 2026",
+                "full_date": "30 May 2026",
+                "difference": "20 hours from now",
+                "tz": "Europe/London"
+            },
+            "location": {
+                "id": "5232",
+                "name": "Sports Hall Court 4, Basingstoke Sports Centre",
+                "type": "resource",
+                "slug": "sports-hall-court-4-basingstoke-sports-centre",
+                "venue_id": 90274,
+                "venue_slug": "basingstoke-sports-centre"
+            },
+            "slot_display_location": "Sports Hall Court 4, Basingstoke Sports Centre",
+            "price": {
+                "benefit_applied": false,
+                "package_applied": false,
+                "formatted": "£12.00",
+                "raw": 1200
+            },
+            "starts_at": {
+                "format_12_hour": "9:00am",
+                "format_24_hour": "09:00"
+            },
+            "ends_at": {
+                "format_12_hour": "9:40am",
+                "format_24_hour": "09:40"
+            },
+            "last_bookable_at": {
+                "format_12_hour": "9:10am",
+                "format_24_hour": "09:10"
+            },
+            "venue_name": "Basingstoke Sports Centre",
+            "pricing_option_id": 993,
+            "cart_type": "purchasableOccurrence",
+            "composite_key": "44d34d97",
+            "booking": null,
+            "bookings_count": 0,
+            "spaces": 1,
+            "capacity": 1,
+            "action_to_show": {
+                "status": "BOOK",
+                "reason": null
+            },
+            "waitlist_id": null,
+            "restrictions": {
+                "pre_waiver": null,
+                "pre_induction": null,
+                "criteria": null
+            },
+            "has_pre_purchase_restrictions": false,
+            "requires_induction": false,
+            "restriction_ids": [
+            ],
+            "benefit_available": "Daily Racquets",
+            "tags": [
+            ]
+        }
+    ]
+}

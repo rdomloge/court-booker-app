@@ -2,6 +2,8 @@ FROM alpine:3.19 AS maven-builder
 
 RUN apk add --no-cache openjdk21-jdk maven
 
+RUN echo Break caching
+
 WORKDIR /build
 COPY pom.xml .
 RUN mvn dependency:resolve dependency:resolve-plugins -q

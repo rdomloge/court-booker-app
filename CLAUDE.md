@@ -2,6 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+# Application
+
+## Layout
+- base package `domloge.courtbooker`
+- source code in `src`
+-- java in `src/main/java`
+-- unit tests in `src/test/java`
+
 ## Build & Run Commands
 
 ```bash
@@ -10,6 +18,11 @@ mvn spring-boot:run        # Run the application
 mvn test                   # Run all tests
 mvn -Dtest=CourtBookerApplicationTests test  # Run a single test class
 ```
+
+## Writing tests
+
+- Test files are named ```[SOURCE_FILE_NAME]Test.java```
+- Test method signatures should be written in the format ```[method being tested]_[test conditions]_[expected outcome]```.
 
 Requires Java 17+ and Maven 3.6+.
 

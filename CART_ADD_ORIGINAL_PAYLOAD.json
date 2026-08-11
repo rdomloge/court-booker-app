@@ -1,0 +1,14 @@
+{
+    "items": [
+        {
+            "id": "AQGdhcKO3fkphPu4HPvoaAcEiJjllogh4A",
+            "type": "activity",
+            "pricing_option_id": 993,
+            "apply_benefit": true,
+            "activity_restriction_ids": [
+            ]
+        }
+    ],
+    "membership_user_id": null,
+    "selected_user_id": null
+}

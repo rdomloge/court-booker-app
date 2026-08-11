@@ -6,11 +6,13 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 import java.io.IOException;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -135,6 +137,20 @@ public class BookingFlowTest {
     private static BetterApiClient.CartDetailsResponse cartWithMissingCount() {
         return new BetterApiClient.CartDetailsResponse(
             new BetterApiClient.CartDetails(1L, "activity-booking", 0, "£0.00", null, List.of(), null));
+    }
+
+    /** A cart holding exactly the court produced by {@code court("c2", "Court 2")}. */
+    private static BetterApiClient.CartDetailsResponse cartHolding(String locationId) {
+        return new BetterApiClient.CartDetailsResponse(
+            new BetterApiClient.CartDetails(1L, "activity-booking", 0, "£0.00", 1,
+                List.of(new BetterApiClient.CartItem(1L, "Badminton",
+                    new BetterApiClient.CartItemPrice("Daily Racquets", false, "£0.00", 0),
+                    new BetterApiClient.CartableResource(
+                        new BetterApiClient.Location(locationId, "Court 2", "resource", "slug", 1L, "venue"),
+                        new BetterApiClient.SlotDate("2026-08-04", null, null, null, null, null, null, null),
+                        new BetterApiClient.TimeFormat(null, "19:00"),
+                        new BetterApiClient.TimeFormat(null, "19:40")))),
+                "hash"));
     }
 
     private static BetterApiClient.CartResponse cartSuccess() {
@@ -370,19 +386,124 @@ public class BookingFlowTest {
     }
 
     @Test
-    void execute_cartAddTransportFailure_doesNotTryAnotherCourt() throws Exception {
+    void execute_cartAddTimeoutCartStaysEmpty_resendsSameCourtUntilDeadline() throws Exception {
         when(client.getCart()).thenReturn(emptyCart());
         when(client.getAvailability(any(), any(), any()))
             .thenReturn(availability(slot("19:00", "19:40", true)));
         when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
             .thenReturn(slots(court("c2", "Court 2"), court("c3", "Court 3")));
-        when(client.addToCart(any())).thenThrow(new IOException("connection reset"));
+        when(client.addToCart(any())).thenAnswer(invocation -> {
+            clock.addAndGet(Duration.ofSeconds(2).toNanos());
+            throw new HttpTimeoutException("request timed out");
+        });
 
-        assertThrows(IOException.class,
+        assertThrows(BookingUnavailableException.class,
             () -> newFlow().execute(client, true, log, new TestStrategy("19:00")));
 
-        verify(client, times(1)).addToCart(any());
+        ArgumentCaptor<BetterApiClient.CourtSlot> captor = ArgumentCaptor.forClass(BetterApiClient.CourtSlot.class);
+        verify(client, atLeast(2)).addToCart(captor.capture());
+        assertTrue(captor.getAllValues().stream().allMatch(c -> "c2".equals(c.id())),
+            "an unanswered send is only ever retried for the same court, never a different one");
         verify(client, never()).checkout(any(), anyInt(), any(), any());
+    }
+
+    @Test
+    void execute_cartAddTimeoutButCartHoldsCourt_checksOutWithoutSecondPost() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart()).thenReturn(cartHolding("loc-c2"));
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenAnswer(invocation -> {
+            clock.addAndGet(Duration.ofSeconds(2).toNanos());
+            throw new HttpTimeoutException("request timed out");
+        });
+        when(client.checkout(any(), anyInt(), any(), any())).thenReturn(checkoutResponse());
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        assertNotNull(results.get(0).cartResponse(), "a recovered cart-add is a real booking, not a dry run");
+        verify(client, times(1)).addToCart(any());
+        verify(client, times(1)).checkout(eq("Daily Racquets"), eq(0),
+            argThat(c -> c != null && "c2".equals(c.id())), any());
+    }
+
+    @Test
+    void execute_cartAddTimeoutThenEmptyCart_resendsAndBooks() throws Exception {
+        AtomicInteger addCalls = new AtomicInteger();
+        when(client.getCart()).thenReturn(emptyCart());
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenAnswer(invocation -> {
+            if (addCalls.incrementAndGet() == 1) {
+                clock.addAndGet(Duration.ofSeconds(2).toNanos());
+                throw new HttpTimeoutException("request timed out");
+            }
+            return cartSuccess();
+        });
+        when(client.checkout(any(), anyInt(), any(), any())).thenReturn(checkoutResponse());
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        verify(client, times(2)).addToCart(argThat(c -> c != null && "c2".equals(c.id())));
+        verify(client, times(1)).checkout(any(), anyInt(), any(), any());
+    }
+
+    @Test
+    void execute_conflictButCartAlreadyHoldsOurCourt_checksOut() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart()).thenReturn(cartHolding("loc-c2"));
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenThrow(new CourtUnavailableException(409, "already in cart"));
+        when(client.checkout(any(), anyInt(), any(), any())).thenReturn(checkoutResponse());
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        verify(client, times(1)).addToCart(any());
+        verify(client, times(1)).checkout(any(), anyInt(), any(), any());
+    }
+
+    @Test
+    void execute_checkoutTimeoutCartEmptied_completesRun() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart());
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenReturn(cartSuccess());
+        when(client.checkout(any(), anyInt(), any(), any()))
+            .thenThrow(new HttpTimeoutException("request timed out"));
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        verify(client, times(1)).checkout(any(), anyInt(), any(), any());
+        assertTrue(log.toString().contains("checkout completed on the server"));
+    }
+
+    @Test
+    void execute_checkoutTimeoutCartStillHeld_resendsCheckout() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart()).thenReturn(cartHolding("loc-c2"));
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenReturn(cartSuccess());
+        when(client.checkout(any(), anyInt(), any(), any()))
+            .thenThrow(new HttpTimeoutException("request timed out"))
+            .thenReturn(checkoutResponse());
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        verify(client, times(2)).checkout(any(), anyInt(), any(), any());
     }
 
     // ---------- checkout behavior ----------

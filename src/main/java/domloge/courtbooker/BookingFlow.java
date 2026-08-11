@@ -165,15 +165,9 @@ public class BookingFlow {
                     }
                     requireLiveIdentity(court);
 
-                    log.appendf("\n=== Adding to cart: %s at %s ===",
-                        court.location().name(), court.starts_at().format_24_hour());
-                    BetterApiClient.CartResponse cartResponse;
-                    try {
-                        cartResponse = client.addToCart(court);
-                    } catch (CourtUnavailableException conflict) {
-                        log.appendf("\n  %s taken by another customer (application status %d); verifying cart before fallback",
-                            court.location().name(), conflict.getEmbeddedStatus());
-                        reconcileEmptyCartAfterConflict(client, log);
+                    BetterApiClient.CartResponse cartResponse =
+                        attemptCartAddWithRecovery(client, log, court, deadline, targetDate, state);
+                    if (cartResponse == null) {
                         lostOccurrenceIds.add(court.id());
                         continue;
                     }
@@ -182,10 +176,10 @@ public class BookingFlow {
                         court.starts_at().format_24_hour(),
                         court.location().name(),
                         cartResponse);
-                    log.appendf("\n  Cart-add confirmed for %s at %s after %d ms",
+                    log.appendf("\n  Cart secured for %s at %s after %d ms",
                         court.location().name(), court.starts_at().format_24_hour(), deadline.elapsedMillis());
 
-                    client.checkout("Daily Racquets", 0, court, log);
+                    checkoutWithRecovery(client, log, court);
                     return List.of(result);
                 }
                 // Every court at this time is gone; move to the next candidate time immediately.
@@ -289,25 +283,141 @@ public class BookingFlow {
         }
     }
 
+    private enum CartState { DEFINITELY_EMPTY, HELD_BY_US, UNSAFE }
+
+    private static final int MAX_CHECKOUT_ATTEMPTS = 5;
+
     /**
-     * After a {@link CourtUnavailableException}, another cart POST is allowed only when a
-     * fresh cart GET proves the conflicting POST had no effect. Anything other than a
-     * definitely-empty cart aborts fallback.
+     * Sends cart-add for one court with impatient, never-blind retries: every failed or
+     * unanswered send is reconciled against a fresh cart GET before anything else happens.
+     * A cart already holding exactly this court means an earlier send landed and the court
+     * is won. A provably empty cart after a timeout permits a re-send of the same court; a
+     * provably empty cart after an application-level conflict means the court is lost.
+     * Anything else is unsafe and aborts the run.
+     *
+     * @return the cart response when the court is secured (directly or discovered in the
+     *         cart after a lost response), or null when the court is confirmed lost.
      */
-    private void reconcileEmptyCartAfterConflict(BetterApiClient client, RunLog log) throws Exception {
-        BetterApiClient.CartDetails details;
+    private BetterApiClient.CartResponse attemptCartAddWithRecovery(BetterApiClient client, RunLog log,
+            BetterApiClient.CourtSlot court, Deadline deadline, LocalDate targetDate, RunState state) throws Exception {
+        String courtName = court.location().name();
+        while (true) {
+            if (deadline.expired()) {
+                throw expiry(targetDate, state);
+            }
+            log.appendf("\n=== Adding to cart: %s at %s ===", courtName, court.starts_at().format_24_hour());
+            try {
+                return client.addToCart(court);
+            } catch (CourtUnavailableException conflict) {
+                log.appendf("\n  %s reported unavailable (application status %d); verifying cart",
+                    courtName, conflict.getEmbeddedStatus());
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                switch (classifyCartForCourt(details, court)) {
+                    case HELD_BY_US -> {
+                        log.appendf("\n  Cart already holds %s; proceeding to checkout", courtName);
+                        return new BetterApiClient.CartResponse(null, details, null);
+                    }
+                    case DEFINITELY_EMPTY -> {
+                        log.append("\n  Cart verified empty; conflict had no effect. Trying next court.");
+                        return null;
+                    }
+                    default -> throw new BetterApiException("cart-reconcile", -1, null,
+                        "cart in unexpected state after court conflict; aborting rather than risking a duplicate");
+                }
+            } catch (IOException e) {
+                log.appendf("\n  Cart-add for %s got no response (%s); reconciling cart",
+                    courtName, e.getClass().getSimpleName());
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                switch (classifyCartForCourt(details, court)) {
+                    case HELD_BY_US -> {
+                        log.appendf("\n  Cart-add had landed: cart holds %s; proceeding to checkout", courtName);
+                        return new BetterApiClient.CartResponse(null, details, null);
+                    }
+                    case DEFINITELY_EMPTY -> log.append("\n  Cart still empty; re-sending cart-add.");
+                    default -> throw new BetterApiException("cart-reconcile", -1, null,
+                        "cart in unexpected state after cart-add timeout; aborting rather than risking a duplicate");
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs checkout with the same reconciled-retry discipline: an emptied cart after an
+     * unanswered send means the order completed on the server; a still-held cart makes the
+     * send safe to repeat. Deliberately not gated on the opening deadline — a checkout
+     * following a secured cart-add must always run to completion — but bounded so a dead
+     * network cannot loop forever.
+     */
+    private void checkoutWithRecovery(BetterApiClient client, RunLog log, BetterApiClient.CourtSlot court) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                client.checkout("Daily Racquets", 0, court, log);
+                return;
+            } catch (IOException e) {
+                if (attempt >= MAX_CHECKOUT_ATTEMPTS) {
+                    throw e;
+                }
+                log.appendf("\n  Checkout got no response (%s); reconciling cart", e.getClass().getSimpleName());
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                switch (classifyCartForCourt(details, court)) {
+                    case DEFINITELY_EMPTY -> {
+                        log.append("\n  Cart is now empty; checkout completed on the server.");
+                        return;
+                    }
+                    case HELD_BY_US -> log.append("\n  Cart still holds the booking; re-sending checkout.");
+                    default -> throw new BetterApiException("checkout", -1, null,
+                        "cart in unexpected state after checkout timeout");
+                }
+            } catch (BetterApiException e) {
+                if (attempt == 1) {
+                    throw e;
+                }
+                // A re-sent checkout that finds an empty cart raced its own earlier send.
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                if (classifyCartForCourt(details, court) == CartState.DEFINITELY_EMPTY) {
+                    log.append("\n  Cart is now empty; checkout completed on the server.");
+                    return;
+                }
+                throw e;
+            }
+        }
+    }
+
+    private BetterApiClient.CartDetails fetchCartForReconciliation(BetterApiClient client, RunLog log) throws Exception {
         try {
-            details = client.getCart().data();
+            return client.getCart().data();
         } catch (Exception fetchFailure) {
-            log.append("\n  Could not verify the cart after the conflict; aborting fallback to avoid a duplicate booking");
+            log.append("\n  Could not verify the cart; aborting to avoid a duplicate booking");
             throw fetchFailure;
         }
-        String reason = describeCartNotDefinitelyEmpty(details);
-        if (reason != null) {
-            throw new BetterApiException("cart-reconcile", -1, null,
-                "after court conflict, " + reason + "; aborting fallback");
+    }
+
+    private CartState classifyCartForCourt(BetterApiClient.CartDetails details, BetterApiClient.CourtSlot court) {
+        Integer count = details.item_count();
+        List<BetterApiClient.CartItem> items = details.items();
+        if (count == null || items == null) {
+            return CartState.UNSAFE;
         }
-        log.append("\n  Cart verified empty; conflict had no effect. Trying next court.");
+        if (count == 0 && items.isEmpty()) {
+            return CartState.DEFINITELY_EMPTY;
+        }
+        if (count == 1 && items.size() == 1 && cartItemMatchesCourt(items.get(0), court)) {
+            return CartState.HELD_BY_US;
+        }
+        return CartState.UNSAFE;
+    }
+
+    /** Identity match on location ID, raw date, and both times — requireLiveIdentity guarantees the court side is populated. */
+    private boolean cartItemMatchesCourt(BetterApiClient.CartItem item, BetterApiClient.CourtSlot court) {
+        BetterApiClient.CartableResource resource = item == null ? null : item.cartable_resource();
+        if (resource == null || resource.location() == null || resource.date() == null
+                || resource.starts_at() == null || resource.ends_at() == null) {
+            return false;
+        }
+        return court.location().id().equals(resource.location().id())
+                && court.date().raw().equals(resource.date().raw())
+                && court.starts_at().format_24_hour().equals(resource.starts_at().format_24_hour())
+                && court.ends_at().format_24_hour().equals(resource.ends_at().format_24_hour());
     }
 
     /** @return null when the cart is definitely empty; otherwise a safe reason it is unsafe to proceed. */

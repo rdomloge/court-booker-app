@@ -70,6 +70,14 @@ mvn test
 
 ### Operational rules
 
+- **Write timeouts are impatient (2s) and retries are never blind.** At release time the
+  API is at peak load and slots vanish in seconds. A cart-add that gets no answer within
+  2s is reconciled against a fresh cart GET before anything else: if the court landed in
+  the cart, the run proceeds straight to checkout; if the cart is provably empty, the same
+  court is re-sent immediately; any other cart state aborts. Checkout follows the same
+  discipline — an emptied cart after an unanswered checkout send means the order completed
+  on the server. The pre-checkout "exactly one matching item" verification backstops every
+  recovery path.
 - **One pod, one run.** Only one pod and one active booking run are allowed per account.
   The Deployment uses `strategy: Recreate` and an in-process permit enforces one run at a
   time. Never scale beyond one replica.

@@ -1,0 +1,13 @@
+{
+    "items": [
+        {
+            "id": "AQGeFnzOAfDyq5knV7mr2XwEh9PFloddAA",
+            "type": "purchasableOccurrence",
+            "pricing_option_id": 993,
+            "apply_benefit": true,
+            "activity_restriction_ids": []
+        }
+    ],
+    "membership_user_id": 4708281,
+    "selected_user_id": null
+}
