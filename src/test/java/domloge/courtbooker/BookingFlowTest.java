@@ -279,7 +279,7 @@ public class BookingFlowTest {
     }
 
     @Test
-    void execute_firstCourtConflictCartCannotBeRead_abortsWithoutAnotherPost() throws Exception {
+    void execute_firstCourtConflictCartUnreadableUntilWindowExpires_pollsThenAbortsWithoutAnotherPost() throws Exception {
         when(client.getCart()).thenReturn(emptyCart()).thenThrow(new IOException("cart fetch failed"));
         when(client.getAvailability(any(), any(), any()))
             .thenReturn(availability(slot("19:00", "19:40", true)));
@@ -291,6 +291,10 @@ public class BookingFlowTest {
             () -> newFlow().execute(client, true, log, new TestStrategy("19:00")));
 
         verify(client, times(1)).addToCart(any());
+        // Reads are idempotent: the reconciliation GET is polled through the whole window
+        // before the run gives up with the cart state unknown.
+        verify(client, atLeast(10)).getCart();
+        assertTrue(log.toString().contains("aborting to avoid a duplicate booking"));
     }
 
     @Test
@@ -454,6 +458,76 @@ public class BookingFlowTest {
     }
 
     @Test
+    void execute_cartAddTimeoutAndCartFetchFailsTransiently_pollsCartThenResendsAndBooks() throws Exception {
+        AtomicInteger addCalls = new AtomicInteger();
+        when(client.getCart()).thenReturn(emptyCart())
+            .thenThrow(new HttpTimeoutException("cart fetch timed out"))
+            .thenThrow(new HttpTimeoutException("cart fetch timed out"))
+            .thenReturn(emptyCart());
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenAnswer(invocation -> {
+            if (addCalls.incrementAndGet() == 1) {
+                clock.addAndGet(Duration.ofSeconds(2).toNanos());
+                throw new HttpTimeoutException("request timed out");
+            }
+            return cartSuccess();
+        });
+        when(client.checkout(any(), anyInt(), any(), any())).thenReturn(checkoutResponse());
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        verify(client, times(4)).getCart();
+        verify(client, times(2)).addToCart(argThat(c -> c != null && "c2".equals(c.id())));
+        assertEquals(2, sleeps.size(), "one poll sleep after each failed cart verify");
+    }
+
+    @Test
+    void execute_cartAddTimeoutAndCartUnreadableUntilWindowExpires_abortsWithoutSecondPost() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart())
+            .thenThrow(new HttpTimeoutException("cart fetch timed out"));
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenAnswer(invocation -> {
+            clock.addAndGet(Duration.ofSeconds(2).toNanos());
+            throw new HttpTimeoutException("request timed out");
+        });
+
+        assertThrows(IOException.class,
+            () -> newFlow().execute(client, true, log, new TestStrategy("19:00")));
+
+        verify(client, times(1)).addToCart(any());
+        verify(client, atLeast(10)).getCart();
+        verify(client, never()).checkout(any(), anyInt(), any(), any());
+        assertTrue(log.toString().contains("aborting to avoid a duplicate booking"));
+    }
+
+    @Test
+    void execute_cartAddTimeoutAndCartFetchRejected_abortsImmediatelyWithoutPolling() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart()).thenThrow(apiException("cart-get", 401));
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenAnswer(invocation -> {
+            clock.addAndGet(Duration.ofSeconds(2).toNanos());
+            throw new HttpTimeoutException("request timed out");
+        });
+
+        BetterApiException exception = assertThrows(BetterApiException.class,
+            () -> newFlow().execute(client, true, log, new TestStrategy("19:00")));
+
+        assertTrue(exception.hasStatus(401));
+        assertTrue(sleeps.isEmpty(), "a non-transient cart failure must not burn window time");
+        verify(client, times(2)).getCart();
+    }
+
+    @Test
     void execute_conflictButCartAlreadyHoldsOurCourt_checksOut() throws Exception {
         when(client.getCart()).thenReturn(emptyCart()).thenReturn(cartHolding("loc-c2"));
         when(client.getAvailability(any(), any(), any()))
@@ -504,6 +578,49 @@ public class BookingFlowTest {
 
         assertEquals(1, results.size());
         verify(client, times(2)).checkout(any(), anyInt(), any(), any());
+    }
+
+    @Test
+    void execute_checkoutTimeoutAndCartFetchFailsTransiently_pollsCartThenCompletesRun() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart())
+            .thenThrow(new HttpTimeoutException("cart fetch timed out"))
+            .thenReturn(emptyCart());
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenReturn(cartSuccess());
+        when(client.checkout(any(), anyInt(), any(), any()))
+            .thenThrow(new HttpTimeoutException("request timed out"));
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        verify(client, times(1)).checkout(any(), anyInt(), any(), any());
+        verify(client, times(3)).getCart();
+        assertTrue(log.toString().contains("checkout completed on the server"));
+    }
+
+    @Test
+    void execute_checkoutTimeoutAndCartNeverReadable_abortsWhenReconcileWindowExpires() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart())
+            .thenThrow(new HttpTimeoutException("cart fetch timed out"));
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenReturn(cartSuccess());
+        when(client.checkout(any(), anyInt(), any(), any()))
+            .thenThrow(new HttpTimeoutException("request timed out"));
+
+        assertThrows(IOException.class,
+            () -> newFlow().execute(client, true, log, new TestStrategy("19:00")));
+
+        verify(client, times(1)).checkout(any(), anyInt(), any(), any());
+        // Checkout ignores the opening deadline but its own reconcile window still bounds the loop.
+        long totalSleptNanos = sleeps.stream().mapToLong(Duration::toNanos).sum();
+        assertEquals(RETRY_WINDOW.toNanos(), totalSleptNanos,
+            "cart polling fills exactly the checkout reconcile window, then aborts");
     }
 
     // ---------- checkout behavior ----------

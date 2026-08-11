@@ -311,7 +311,7 @@ public class BookingFlow {
             } catch (CourtUnavailableException conflict) {
                 log.appendf("\n  %s reported unavailable (application status %d); verifying cart",
                     courtName, conflict.getEmbeddedStatus());
-                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log, deadline);
                 switch (classifyCartForCourt(details, court)) {
                     case HELD_BY_US -> {
                         log.appendf("\n  Cart already holds %s; proceeding to checkout", courtName);
@@ -327,7 +327,7 @@ public class BookingFlow {
             } catch (IOException e) {
                 log.appendf("\n  Cart-add for %s got no response (%s); reconciling cart",
                     courtName, e.getClass().getSimpleName());
-                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log, deadline);
                 switch (classifyCartForCourt(details, court)) {
                     case HELD_BY_US -> {
                         log.appendf("\n  Cart-add had landed: cart holds %s; proceeding to checkout", courtName);
@@ -345,10 +345,12 @@ public class BookingFlow {
      * Runs checkout with the same reconciled-retry discipline: an emptied cart after an
      * unanswered send means the order completed on the server; a still-held cart makes the
      * send safe to repeat. Deliberately not gated on the opening deadline — a checkout
-     * following a secured cart-add must always run to completion — but bounded so a dead
-     * network cannot loop forever.
+     * following a secured cart-add must always run to completion — but bounded twice over:
+     * a capped number of checkout sends, and a fresh reconciliation window of the same
+     * length as the opening window, so a dead network cannot loop forever.
      */
     private void checkoutWithRecovery(BetterApiClient client, RunLog log, BetterApiClient.CourtSlot court) throws Exception {
+        Deadline reconcileWindow = new Deadline(nanoTime.getAsLong(), retryWindow.toNanos());
         for (int attempt = 1; ; attempt++) {
             try {
                 client.checkout("Daily Racquets", 0, court, log);
@@ -358,7 +360,7 @@ public class BookingFlow {
                     throw e;
                 }
                 log.appendf("\n  Checkout got no response (%s); reconciling cart", e.getClass().getSimpleName());
-                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log, reconcileWindow);
                 switch (classifyCartForCourt(details, court)) {
                     case DEFINITELY_EMPTY -> {
                         log.append("\n  Cart is now empty; checkout completed on the server.");
@@ -373,7 +375,7 @@ public class BookingFlow {
                     throw e;
                 }
                 // A re-sent checkout that finds an empty cart raced its own earlier send.
-                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log);
+                BetterApiClient.CartDetails details = fetchCartForReconciliation(client, log, reconcileWindow);
                 if (classifyCartForCourt(details, court) == CartState.DEFINITELY_EMPTY) {
                     log.append("\n  Cart is now empty; checkout completed on the server.");
                     return;
@@ -383,13 +385,53 @@ public class BookingFlow {
         }
     }
 
-    private BetterApiClient.CartDetails fetchCartForReconciliation(BetterApiClient client, RunLog log) throws Exception {
-        try {
-            return client.getCart().data();
-        } catch (Exception fetchFailure) {
-            log.append("\n  Could not verify the cart; aborting to avoid a duplicate booking");
-            throw fetchFailure;
+    /**
+     * Fetches the cart for reconciliation, polling through transient failures: a cart read
+     * is idempotent, so repeating it can never cause a duplicate, and its answer is what
+     * decides whether a write may be repeated. Transport failures, 429s, 5xxs, and
+     * malformed success bodies are retried on the poll interval until {@code deadline}
+     * expires; any other failure, or an exhausted deadline, aborts the run because the cart
+     * state is unknowable.
+     */
+    private BetterApiClient.CartDetails fetchCartForReconciliation(BetterApiClient client, RunLog log,
+            Deadline deadline) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return client.getCart().data();
+            } catch (IOException | BetterApiException fetchFailure) {
+                if (!isTransientCartFetchFailure(fetchFailure)) {
+                    log.appendf("\n  Could not verify the cart (%s); aborting to avoid a duplicate booking",
+                        fetchFailure.getClass().getSimpleName());
+                    throw fetchFailure;
+                }
+                if (deadline.expired()) {
+                    log.appendf("\n  Could not verify the cart before the window expired (%d attempt(s)); aborting to avoid a duplicate booking",
+                        attempt);
+                    throw fetchFailure;
+                }
+                if (attempt == 1 || attempt % 10 == 0) {
+                    log.appendf("\n  Cart verify attempt %d failed (%s); continuing to poll",
+                        attempt, fetchFailure.getClass().getSimpleName());
+                }
+                sleepAtMostRemaining(deadline);
+            }
         }
+    }
+
+    /**
+     * Transport failures and 429/5xx statuses can heal while the server is melting down at
+     * release time; a 2xx status here means the body was unusable, which can equally be a
+     * proxy under load. Any other status means the request itself is wrong and waiting
+     * cannot fix it.
+     */
+    private static boolean isTransientCartFetchFailure(Exception failure) {
+        if (failure instanceof IOException) {
+            return true;
+        }
+        int status = ((BetterApiException) failure).getStatusCode();
+        return status == 429
+            || (status >= 500 && status <= 599)
+            || (status >= 200 && status <= 299);
     }
 
     private CartState classifyCartForCourt(BetterApiClient.CartDetails details, BetterApiClient.CourtSlot court) {
