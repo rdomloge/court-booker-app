@@ -76,8 +76,11 @@ mvn test
   the cart, the run proceeds straight to checkout; if the cart is provably empty, the same
   court is re-sent immediately; any other cart state aborts. Checkout follows the same
   discipline — an emptied cart after an unanswered checkout send means the order completed
-  on the server. The pre-checkout "exactly one matching item" verification backstops every
-  recovery path.
+  on the server. The reconciliation GET is itself polled through transient failures
+  (timeouts, 429s, 5xxs) for the rest of the retry window — reads are idempotent, and
+  giving up early with the cart state unknown is the only unsafe move. Only a closed
+  window or a non-transient rejection aborts the run. The pre-checkout "exactly one
+  matching item" verification backstops every recovery path.
 - **One pod, one run.** Only one pod and one active booking run are allowed per account.
   The Deployment uses `strategy: Recreate` and an in-process permit enforces one run at a
   time. Never scale beyond one replica.
