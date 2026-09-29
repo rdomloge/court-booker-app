@@ -1,8 +1,8 @@
 [ {
-  "id" : "0c193adc-5428-4ad9-9a43-bf8ebb0717ff",
-  "strategyName" : "Tuesday Evening Badminton",
-  "cronExpression" : "0 59 21 * * TUE",
+  "id" : "c65969b5-45e2-470f-8f0f-07a3eb757391",
+  "strategyName" : "Tuesday eve 1940",
+  "cronExpression" : "00 59 21 * * TUE",
   "enabled" : true,
-  "createdAt" : [ 2026, 4, 14, 11, 8, 20, 715652300 ],
+  "createdAt" : [ 2026, 8, 26, 14, 32, 40, 601393800 ],
   "lastRunAt" : null
 } ]

@@ -12,13 +12,13 @@ import java.util.Map;
 import static domloge.courtbooker.BookingStrategy.getBookableSlot;
 
 @Component
-public class TuesdayEveningBookingStrategy implements BookingStrategy {
+public class TuesdayEve1940BookingStrategy implements BookingStrategy {
 
-    private static final List<String> TIME_PRIORITY = List.of("19:00", "19:40", "20:20", "21:00");
+    private static final List<String> TIME_PRIORITY = List.of("19:40", "20:20", "19:00", "21:00");
 
     @Override
     public String getName() {
-        return "Tuesday Evening Badminton";
+        return "Tuesday eve 1940";
     }
 
     @Override

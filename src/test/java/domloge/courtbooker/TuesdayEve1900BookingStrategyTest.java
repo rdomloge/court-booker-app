@@ -9,9 +9,9 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-public class TuesdayEveningBookingStrategyTest {
+public class TuesdayEve1900BookingStrategyTest {
 
-    private final TuesdayEveningBookingStrategy strategy = new TuesdayEveningBookingStrategy();
+    private final TuesdayEve1900BookingStrategy strategy = new TuesdayEve1900BookingStrategy();
 
     private static BetterApiClient.TimeSlot slot(String start, boolean bookable) {
         return new BetterApiClient.TimeSlot(
