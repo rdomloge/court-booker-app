@@ -233,6 +233,54 @@ public class BookingFlowTest {
         verify(client, never()).addToCart(any());
     }
 
+    @Test
+    void execute_slotsLookupTimesOutThenSucceeds_refreshesAvailabilityAndBooks() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart());
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenThrow(new HttpTimeoutException("request timed out"))
+            .thenReturn(slots(court("c2", "Court 2")));
+        when(client.addToCart(any())).thenReturn(cartSuccess());
+        when(client.checkout(any(), anyInt(), any(), any())).thenReturn(checkoutResponse());
+
+        List<BookingResult> results = newFlow().execute(client, true, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        assertEquals("Court 2", results.get(0).courtName());
+        verify(client, times(2)).getAvailability(any(), any(), any());
+        verify(client, times(2)).getSlots(any(), any(), any(), eq("19:00"), any(), any());
+        assertTrue(log.toString().contains("got no response (HttpTimeoutException)"));
+    }
+
+    @Test
+    void execute_slotsLookupTimesOutUntilDeadline_throwsBookingUnavailableException() throws Exception {
+        when(client.getCart()).thenReturn(emptyCart());
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenThrow(new HttpTimeoutException("request timed out"));
+
+        assertThrows(BookingUnavailableException.class,
+            () -> newFlow().execute(client, true, log, new TestStrategy("19:00")));
+
+        verify(client, never()).addToCart(any());
+    }
+
+    @Test
+    void execute_dryRunSlotsLookupTimesOutThenSucceeds_refreshesAvailabilityAndSelects() throws Exception {
+        when(client.getAvailability(any(), any(), any()))
+            .thenReturn(availability(slot("19:00", "19:40", true)));
+        when(client.getSlots(any(), any(), any(), eq("19:00"), any(), any()))
+            .thenThrow(new HttpTimeoutException("request timed out"))
+            .thenReturn(slots(court("c2", "Court 2")));
+
+        List<BookingResult> results = newFlow().execute(client, false, log, new TestStrategy("19:00"));
+
+        assertEquals(1, results.size());
+        verify(client, times(2)).getAvailability(any(), any(), any());
+    }
+
     // ---------- conflict fallback and reconciliation ----------
 
     @Test

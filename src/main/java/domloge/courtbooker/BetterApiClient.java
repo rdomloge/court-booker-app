@@ -58,8 +58,9 @@ public class BetterApiClient {
     private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(3);
     // Deliberately impatient: at release time every waiting customer is hammering the API,
     // and a slot lost to a 5s wait is gone. The flow reconciles timed-out writes against a
-    // fresh cart GET before ever re-sending, so short timeouts are safe.
-    private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(2);
+    // fresh cart GET before ever re-sending, so short timeouts are safe. 2s proved too short:
+    // slots lookups at release time timed out on every attempt.
+    private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration DEFAULT_RETRY_DELAY = Duration.ofMillis(250);
     private static final Duration MAX_RETRY_AFTER_DELAY = Duration.ofSeconds(1);
 

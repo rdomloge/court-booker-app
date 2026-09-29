@@ -153,6 +153,11 @@ public class BookingFlow {
                         break;
                     }
                     throw e;
+                } catch (IOException e) {
+                    // Slots is a read: a transport failure is always safe to retry within the window.
+                    log.appendf("\n  Slots lookup for %s got no response (%s); backing off for a fresh availability cycle",
+                        timeSlot.starts_at().format_24_hour(), e.getClass().getSimpleName());
+                    break;
                 }
 
                 List<BetterApiClient.CourtSlot> courts = orderedCandidateCourts(slotsResponse.data());
@@ -216,6 +221,8 @@ public class BookingFlow {
                         break;
                     }
                     throw e;
+                } catch (IOException e) {
+                    break;
                 }
 
                 List<BetterApiClient.CourtSlot> courts = orderedCandidateCourts(slotsResponse.data());
